@@ -1,6 +1,10 @@
 import os
 
 from dotenv import load_dotenv
+from urllib.parse import quote
+from celery.schedules import crontab
+
+
 
 """
 Django settings for config project.
@@ -51,6 +55,7 @@ INSTALLED_APPS = [
     'apps.core',
     'apps.chillme',
     "apps.accounts",
+    "django_celery_beat",
     
 ]
 
@@ -92,7 +97,9 @@ AUTHENTICATION_BACKENDS = [
     "allauth.account.auth_backends.AuthenticationBackend",
 ]
 
-ACCOUNT_EMAIL_VERIFICATION = "none"
+ACCOUNT_EMAIL_VERIFICATION = "mandatory"
+ACCOUNT_SIGNUP_FIELDS = ["username*", "email*", "password1*", "password2*"]
+ACCOUNT_EMAIL_CONFIRMATION_ANONYMOUS_REDIRECT_URL = "account_login"
 
 LOGIN_REDIRECT_URL = "chillme:event-list"
 LOGOUT_REDIRECT_URL = "chillme:event-list"
@@ -198,6 +205,55 @@ REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
 REDIS_DB = int(os.getenv("REDIS_DB", "1"))
 REDIS_USERNAME = os.getenv("REDIS_USERNAME") or None
 REDIS_PASSWORD = os.getenv("REDIS_PASSWORD") or None
+
+def build_redis_url(database: int) -> str:
+    """依目前 .env 的 Redis 設定建立 Celery 使用的連線 URL。"""
+    credentials = ""
+
+    if REDIS_PASSWORD:
+        password = quote(REDIS_PASSWORD, safe="")
+        if REDIS_USERNAME:
+            username = quote(REDIS_USERNAME, safe="")
+            credentials = f"{username}:{password}@"
+        else:
+            credentials = f":{password}@"
+
+    return f"redis://{credentials}{REDIS_HOST}:{REDIS_PORT}/{database}"
+
+
+CELERY_BROKER_DB = int(os.getenv("CELERY_BROKER_DB", "2"))
+CELERY_RESULT_DB = int(os.getenv("CELERY_RESULT_DB", "3"))
+
+# Broker 保存等待 Worker 處理的任務；Result Backend 保存任務狀態與結果。
+# 兩者都由同一份 REDIS_* 設定組成 URL，不在這裡寫帳密。
+CELERY_BROKER_URL = build_redis_url(CELERY_BROKER_DB)
+CELERY_RESULT_BACKEND = build_redis_url(CELERY_RESULT_DB)
+
+# 本課程的任務參數與結果使用 JSON，避免任意 Python 物件反序列化的風險。
+CELERY_ACCEPT_CONTENT = ["json"]
+CELERY_TASK_SERIALIZER = "json"
+CELERY_RESULT_SERIALIZER = "json"
+
+# 與 Django 使用相同的時區；後續 Celery Beat 排程也會依此解讀時間。
+CELERY_TIMEZONE = TIME_ZONE
+CELERY_TASK_TRACK_STARTED = True
+CELERY_TASK_TIME_LIMIT = 30 * 60
+CELERY_BEAT_SCHEDULER = "django_celery_beat.schedulers:DatabaseScheduler"
+
+# Keep email credentials outside version control.  The sender must use a
+# domain verified in the Resend dashboard.
+RESEND_API_KEY = os.getenv("RESEND_API_KEY", "")
+RESEND_FROM_EMAIL = os.getenv("RESEND_FROM_EMAIL", "")
+EMAIL_BACKEND = "apps.accounts.email_backend.ResendEmailBackend"
+DEFAULT_FROM_EMAIL = RESEND_FROM_EMAIL
+
+CELERY_BEAT_SCHEDULE = {
+    "test-heartbeat-every-30-seconds": {
+        "task": "apps.chillme.tasks.test_celery_task",
+        "schedule": 30.0,
+        "args": ("Celery Beat 排程正常執行！",),
+    },
+}
 
 CACHES = {
     "default": {

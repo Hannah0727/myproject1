@@ -6,6 +6,7 @@ from django.urls import reverse
 from unittest.mock import patch
 
 from .models import Event, Registration
+from .tasks import send_registration_confirmation
 from .views import EVENT_LIST_CACHE_VERSION_KEY
 
 
@@ -194,14 +195,17 @@ class EventParticipationTests(TestCase):
             capacity=1,
         )
 
-    def test_authenticated_user_can_register_once_and_cancel(self):
+    @patch("apps.chillme.views.send_registration_confirmation.delay")
+    def test_authenticated_user_can_register_once_and_cancel(self, delay):
         self.client.force_login(self.member)
         register_url = reverse("chillme:event-register", kwargs={"event_id": self.event.id})
 
-        self.client.post(register_url)
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.post(register_url)
         self.client.post(register_url)
 
         self.assertEqual(Registration.objects.filter(event=self.event, user=self.member).count(), 1)
+        delay.assert_called_once_with(self.event.id, self.member.id)
         response = self.client.post(reverse("chillme:event-cancel-registration", kwargs={"event_id": self.event.id}))
         self.assertRedirects(response, reverse("chillme:event-detail", kwargs={"event_id": self.event.id}))
         self.assertFalse(Registration.objects.filter(event=self.event, user=self.member).exists())
@@ -235,3 +239,19 @@ class EventParticipationTests(TestCase):
         self.assertRedirects(response, reverse("chillme:event-detail", kwargs={"event_id": event.id}))
         self.assertEqual(event.location, "河濱公園")
         self.assertEqual(event.capacity, 6)
+
+    @patch("apps.chillme.tasks.EmailMultiAlternatives")
+    @override_settings(
+        RESEND_API_KEY="re_test",
+        RESEND_FROM_EMAIL="揪命啊 <noreply@example.com>",
+    )
+    def test_registration_confirmation_sends_email_to_the_registered_user(self, email_message):
+        self.member.email = "member@example.com"
+        self.member.save(update_fields=["email"])
+        email_message.return_value.send.return_value = 1
+        result = send_registration_confirmation.run(self.event.id, self.member.id)
+
+        self.assertEqual(result["status"], "sent")
+        self.assertEqual(result["sent_count"], 1)
+        self.assertEqual(email_message.call_args.kwargs["to"], ["member@example.com"])
+        self.assertEqual(email_message.return_value.attach_alternative.call_args.args[1], "text/html")
