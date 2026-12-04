@@ -1,0 +1,12 @@
+{% extends "core/base.html" %}
+{% block title %}開啟邀請函｜揪命啊{% endblock %}
+{% block content %}
+<main class="mx-auto flex min-h-screen max-w-md items-center px-6 py-12"><section class="w-full text-center">
+  <div class="invite-envelope mx-auto max-w-sm rounded-3xl bg-[#F5D7E5] p-3 shadow-xl">
+    <div class="rounded-2xl bg-[#fffdf9] px-7 py-10"><p class="font-bold tracking-[.2em] text-[#D46A97]">✉ 揪命啊的邀請函</p><div class="mx-auto my-5 grid h-12 w-12 place-items-center rounded-full bg-[#D46A97] text-xl text-white">♥</div>
+      {% if can_confirm %}<h1 class="text-3xl font-black text-[var(--site-ink)]">打開你的邀請吧！</h1><p class="mt-4 leading-7 text-slate-500">確認 {{ email }} 的信箱後，就能開始認識新朋友。</p><form method="post" class="mt-7">{% csrf_token %}<button class="site-button site-button--primary w-full !rounded-xl" type="submit">開啟邀請，完成驗證</button></form>{% else %}<h1 class="text-3xl font-black text-[var(--site-ink)]">這封邀請已失效</h1><p class="mt-4 leading-7 text-slate-500">請回到登入頁重新申請驗證信。</p><a class="site-button site-button--primary mt-7 inline-block !rounded-xl" href="{% url 'account_login' %}">前往登入</a>{% endif %}
+    </div>
+  </div>
+</section></main>
+<style>@media (prefers-reduced-motion:no-preference){.invite-envelope{animation:invite-open .7s ease-out both}@keyframes invite-open{0%{transform:translateY(16px) rotateX(-18deg);opacity:0}100%{transform:translateY(0) rotateX(0);opacity:1}}}</style>
+{% endblock %}
