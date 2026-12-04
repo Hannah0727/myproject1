@@ -4,8 +4,6 @@
       揪命啊<span class="text-[var(--site-accent)]">！</span>
     </a>
     <div class="flex flex-wrap items-center gap-3 text-sm font-semibold md:gap-5">
-      <a href="{% url 'core:home' %}#how">怎麼開始</a>
-      <a href="{% url 'core:home' %}#categories">探索類別</a>
       <a class="site-button site-button--secondary !px-4 !py-2" href="{% url 'chillme:event-list' %}">活動列表</a>
       {% if user.is_authenticated %}
         <a href="{% url 'chillme:dashboard' %}" class="font-bold text-[var(--site-ink)] hover:text-[var(--site-primary)] hover:underline">我的揪團</a>

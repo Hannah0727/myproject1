@@ -1,4 +1,6 @@
 
+import calendar
+from datetime import datetime, time, timedelta
 from hashlib import sha256
 
 from django.contrib.auth.mixins import LoginRequiredMixin
@@ -6,13 +8,15 @@ from django.core.cache import cache
 from django.core.exceptions import ObjectDoesNotExist
 from django.core.paginator import EmptyPage, PageNotAnInteger, Paginator
 from django.db import IntegrityError, transaction
-from django.db.models import Count
+from django.db.models import Count, Q
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.views import View
+from django.utils import timezone
 
-from .models import Event, Registration, Tag
+from .models import Event, PersonalScheduleEntry, Registration, Tag
+from .tasks import send_registration_confirmation
 
 
 EVENT_LIST_CACHE_VERSION_KEY = "chillme:event-list:version"
@@ -298,6 +302,11 @@ class EventRegistrationView(LoginRequiredMixin, View):
                     user=request.user,
                     participant_name=participant_name,
                 )
+                transaction.on_commit(
+                    lambda event_id=event.id, user_id=request.user.id: (
+                        send_registration_confirmation.delay(event_id, user_id)
+                    )
+                )
             except IntegrityError:
                 pass
         return redirect("chillme:event-detail", event_id=event_id)
@@ -311,11 +320,83 @@ class EventRegistrationCancelView(LoginRequiredMixin, View):
 
 class DashboardView(LoginRequiredMixin, View):
     def get(self, request):
+        today = timezone.localdate()
+        try:
+            year = int(request.GET.get("year", today.year))
+            month = int(request.GET.get("month", today.month))
+            if not 1 <= month <= 12:
+                raise ValueError
+            current_month = datetime(year, month, 1).date()
+        except ValueError:
+            current_month = today.replace(day=1)
+
+        next_month = (current_month.replace(day=28) + timedelta(days=4)).replace(day=1)
+        previous_month = (current_month - timedelta(days=1)).replace(day=1)
+        month_events = Event.objects.filter(
+            Q(owner=request.user) | Q(registrations__user=request.user),
+            event_at__gte=timezone.make_aware(datetime.combine(current_month, time.min)),
+            event_at__lt=timezone.make_aware(datetime.combine(next_month, time.min)),
+        ).order_by("event_at").distinct()
+        events_by_date = {}
+        for event in month_events:
+            events_by_date.setdefault(timezone.localtime(event.event_at).date(), []).append(event)
+        personal_entries = PersonalScheduleEntry.objects.filter(
+            owner=request.user,
+            scheduled_at__gte=timezone.make_aware(datetime.combine(current_month, time.min)),
+            scheduled_at__lt=timezone.make_aware(datetime.combine(next_month, time.min)),
+        )
+        for entry in personal_entries:
+            events_by_date.setdefault(timezone.localtime(entry.scheduled_at).date(), []).append(entry)
+
+        calendar_weeks = []
+        for week in calendar.Calendar(firstweekday=6).monthdatescalendar(
+            current_month.year, current_month.month,
+        ):
+            calendar_weeks.append([
+                {"date": day, "is_current_month": day.month == current_month.month, "events": events_by_date.get(day, [])}
+                for day in week
+            ])
         return render(
             request,
             "chillme/dashboard.html",
             {
                 "owned_events": Event.objects.filter(owner=request.user).prefetch_related("registrations"),
                 "registered_events": Event.objects.filter(registrations__user=request.user).distinct(),
+                "calendar_month": current_month,
+                "calendar_weeks": calendar_weeks,
+                "calendar_previous_month": previous_month,
+                "calendar_next_month": next_month,
             },
         )
+
+
+class PersonalScheduleEntryCreateView(LoginRequiredMixin, View):
+    def post(self, request):
+        title = request.POST.get("title", "").strip()
+        scheduled_at = request.POST.get("scheduled_at", "").strip()
+        from django.utils.dateparse import parse_datetime
+        value = parse_datetime(scheduled_at)
+        if title and value:
+            if timezone.is_naive(value):
+                value = timezone.make_aware(value)
+            PersonalScheduleEntry.objects.create(owner=request.user, title=title[:100], scheduled_at=value, note=request.POST.get("note", "").strip())
+        return redirect("chillme:dashboard")
+
+
+class PersonalScheduleEntryEditView(LoginRequiredMixin, View):
+    def post(self, request, entry_id):
+        entry = get_object_or_404(PersonalScheduleEntry, id=entry_id, owner=request.user)
+        from django.utils.dateparse import parse_datetime
+        value = parse_datetime(request.POST.get("scheduled_at", ""))
+        title = request.POST.get("title", "").strip()
+        if title and value:
+            entry.title, entry.note = title[:100], request.POST.get("note", "").strip()
+            entry.scheduled_at = timezone.make_aware(value) if timezone.is_naive(value) else value
+            entry.save(update_fields=["title", "note", "scheduled_at"])
+        return redirect("chillme:dashboard")
+
+
+class PersonalScheduleEntryDeleteView(LoginRequiredMixin, View):
+    def post(self, request, entry_id):
+        get_object_or_404(PersonalScheduleEntry, id=entry_id, owner=request.user).delete()
+        return redirect("chillme:dashboard")

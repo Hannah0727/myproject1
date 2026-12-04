@@ -131,3 +131,17 @@ class Registration(models.Model):
 
     def __str__(self):
         return f"{self.event.name}｜{self.participant_name}"
+
+
+class PersonalScheduleEntry(models.Model):
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="personal_schedule_entries")
+    title = models.CharField(max_length=100)
+    scheduled_at = models.DateTimeField()
+    note = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("scheduled_at",)
+
+    def __str__(self):
+        return self.title

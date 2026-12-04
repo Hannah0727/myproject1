@@ -3,9 +3,11 @@ from django.core.cache import cache
 from django.db import transaction
 from django.test import TestCase, override_settings
 from django.urls import reverse
+from django.utils import timezone
+from datetime import datetime
 from unittest.mock import patch
 
-from .models import Event, Registration
+from .models import Event, PersonalScheduleEntry, Registration
 from .tasks import send_registration_confirmation
 from .views import EVENT_LIST_CACHE_VERSION_KEY
 
@@ -228,6 +230,67 @@ class EventParticipationTests(TestCase):
         self.assertContains(response, self.event.name)
         self.assertContains(response, joined_event.name)
 
+    def test_dashboard_calendar_only_shows_the_current_users_scheduled_events_once(self):
+        self.event.event_at = timezone.make_aware(datetime(2026, 12, 20, 14, 30))
+        self.event.save(update_fields=["event_at"])
+        joined_event = Event.objects.create(
+            name="電影", code="MOVIE-CALENDAR", owner=self.member,
+            event_at=timezone.make_aware(datetime(2026, 12, 21, 19, 0)),
+        )
+        other_event = Event.objects.create(
+            name="別人的活動", code="OTHER-CALENDAR", owner=self.member,
+            event_at=timezone.make_aware(datetime(2026, 12, 22, 19, 0)),
+        )
+        no_time_event = Event.objects.create(name="時間待定", code="NO-TIME-DASH", owner=self.owner)
+        Registration.objects.create(event=self.event, user=self.owner, participant_name="owner")
+        Registration.objects.create(event=joined_event, user=self.owner, participant_name="owner")
+        self.client.force_login(self.owner)
+
+        response = self.client.get(reverse("chillme:dashboard"), {"year": 2026, "month": 12})
+        calendar_markup = response.content.decode().split('aria-labelledby="my-calendar-heading"', 1)[1].split('<section class="mt-10">', 1)[0]
+
+        self.assertContains(response, "我的行事曆")
+        self.assertEqual(calendar_markup.count(self.event.name), 1)
+        self.assertEqual(calendar_markup.count(joined_event.name), 1)
+        self.assertNotContains(response, other_event.name)
+        self.assertContains(response, no_time_event.name, count=1)
+
+    def test_dashboard_calendar_navigates_months_and_requires_login(self):
+        self.client.force_login(self.owner)
+        december = self.client.get(reverse("chillme:dashboard"), {"year": 2026, "month": 12})
+        invalid = self.client.get(reverse("chillme:dashboard"), {"year": "bad", "month": 99})
+
+        self.assertContains(december, "?year=2027&month=1")
+        self.assertEqual(invalid.status_code, 200)
+        self.assertContains(invalid, str(timezone.localdate().year))
+
+        self.client.logout()
+        anonymous = self.client.get(reverse("chillme:dashboard"))
+        self.assertEqual(anonymous.status_code, 302)
+        self.assertIn(reverse("account_login"), anonymous["Location"])
+
+    def test_user_can_create_edit_and_delete_a_personal_schedule_entry(self):
+        self.client.force_login(self.owner)
+        self.client.post(reverse("chillme:personal-entry-create"), {"title": "看牙醫", "scheduled_at": "2026-12-20T09:30", "note": "帶健保卡"})
+        entry = PersonalScheduleEntry.objects.get(owner=self.owner, title="看牙醫")
+        dashboard = self.client.get(reverse("chillme:dashboard"), {"year": 2026, "month": 12})
+        self.assertContains(dashboard, "看牙醫")
+        self.assertContains(dashboard, 'value="2026-12-20T09:30"')
+        self.client.post(reverse("chillme:personal-entry-edit", kwargs={"entry_id": entry.id}), {"title": "回診", "scheduled_at": "2026-12-20T10:00", "note": "改時間"})
+        entry.refresh_from_db()
+        self.assertEqual((entry.title, entry.note), ("回診", "改時間"))
+        self.client.post(reverse("chillme:personal-entry-delete", kwargs={"entry_id": entry.id}))
+        self.assertFalse(PersonalScheduleEntry.objects.filter(id=entry.id).exists())
+
+    def test_user_cannot_change_another_users_personal_schedule_entry(self):
+        entry = PersonalScheduleEntry.objects.create(owner=self.member, title="別人的安排", scheduled_at=timezone.make_aware(datetime(2026, 12, 20, 9, 30)))
+        self.client.force_login(self.owner)
+        response = self.client.post(reverse("chillme:personal-entry-edit", kwargs={"entry_id": entry.id}), {"title": "被修改", "scheduled_at": "2026-12-20T10:00"})
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(self.client.post(reverse("chillme:personal-entry-delete", kwargs={"entry_id": entry.id})).status_code, 404)
+        entry.refresh_from_db()
+        self.assertEqual(entry.title, "別人的安排")
+
     def test_create_event_accepts_schedule_location_and_capacity(self):
         self.client.force_login(self.owner)
         response = self.client.post(
@@ -239,6 +302,14 @@ class EventParticipationTests(TestCase):
         self.assertRedirects(response, reverse("chillme:event-detail", kwargs={"event_id": event.id}))
         self.assertEqual(event.location, "河濱公園")
         self.assertEqual(event.capacity, 6)
+
+    def test_public_calendar_and_external_calendar_actions_are_removed(self):
+        self.assertEqual(self.client.get("/chillme/calendar/").status_code, 404)
+        self.assertEqual(self.client.get(f"/chillme/events/{self.event.id}/calendar.ics").status_code, 404)
+
+        response = self.client.get(reverse("chillme:event-detail", kwargs={"event_id": self.event.id}))
+        self.assertNotContains(response, "加入 Google Calendar")
+        self.assertNotContains(response, "下載 .ics 檔")
 
     @patch("apps.chillme.tasks.EmailMultiAlternatives")
     @override_settings(
