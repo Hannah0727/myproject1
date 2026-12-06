@@ -15,6 +15,21 @@ class UserProfile(models.Model):
         blank=True,
         verbose_name="顯示名稱",
     )
+    bio = models.TextField(
+        blank=True,
+        max_length=500,
+        verbose_name="自我介紹",
+    )
+    avatar_url = models.URLField(
+        blank=True,
+        verbose_name="頭像網址",
+    )
+    interests = models.ManyToManyField(
+        "chillme.Tag",
+        blank=True,
+        related_name="interested_profiles",
+        verbose_name="感興趣標籤",
+    )
 
     class Meta:
         verbose_name = "使用者個人資料"

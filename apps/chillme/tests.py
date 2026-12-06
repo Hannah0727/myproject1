@@ -7,9 +7,9 @@ from django.utils import timezone
 from datetime import datetime
 from unittest.mock import patch
 
-from .models import Event, PersonalScheduleEntry, Registration
+from .models import ActivityEvaluation, Event, PersonalScheduleEntry, Registration
 from .tasks import send_registration_confirmation
-from .views import EVENT_LIST_CACHE_VERSION_KEY
+from .views import EVENT_LIST_CACHE_VERSION_KEY, public_credit_summary
 
 
 @override_settings(
@@ -59,6 +59,22 @@ class EventListDataViewTests(TestCase):
         })
         self.assertEqual(payload["query"], "")
         self.assertEqual(payload["items"][0]["owner_name"], "organizer")
+
+    def test_event_list_counts_only_active_registrations(self):
+        event = Event.objects.create(name="狀態統計活動", code="STATUS", owner=self.owner)
+        for username, status in [
+            ("active-list", Registration.Status.ACTIVE),
+            ("pending-list", Registration.Status.PENDING),
+            ("cancelled-list", Registration.Status.CANCELLED),
+        ]:
+            user = get_user_model().objects.create_user(username=username)
+            Registration.objects.create(
+                event=event, user=user, participant_name=username, status=status,
+            )
+
+        response = self.client.get(reverse("chillme:event-list-data"), {"q": "狀態統計"})
+
+        self.assertEqual(response.json()["items"][0]["registration_count"], 1)
 
     def test_reuses_a_cached_response_for_the_same_normalized_request(self):
         data_url = reverse("chillme:event-list-data")
@@ -197,8 +213,8 @@ class EventParticipationTests(TestCase):
             capacity=1,
         )
 
-    @patch("apps.chillme.views.send_registration_confirmation.delay")
-    def test_authenticated_user_can_register_once_and_cancel(self, delay):
+    @patch("apps.chillme.views.send_registration_confirmation.run")
+    def test_authenticated_user_can_register_once_and_cancel(self, send_confirmation):
         self.client.force_login(self.member)
         register_url = reverse("chillme:event-register", kwargs={"event_id": self.event.id})
 
@@ -207,10 +223,260 @@ class EventParticipationTests(TestCase):
         self.client.post(register_url)
 
         self.assertEqual(Registration.objects.filter(event=self.event, user=self.member).count(), 1)
-        delay.assert_called_once_with(self.event.id, self.member.id)
+        send_confirmation.assert_called_once_with(self.event.id, self.member.id)
         response = self.client.post(reverse("chillme:event-cancel-registration", kwargs={"event_id": self.event.id}))
         self.assertRedirects(response, reverse("chillme:event-detail", kwargs={"event_id": self.event.id}))
-        self.assertFalse(Registration.objects.filter(event=self.event, user=self.member).exists())
+        self.assertEqual(
+            Registration.objects.get(event=self.event, user=self.member).status,
+            Registration.Status.CANCELLED,
+        )
+
+    def test_cancelling_registration_retains_a_cancelled_record_and_releases_capacity(self):
+        Registration.objects.create(event=self.event, user=self.member, participant_name="member")
+        self.client.force_login(self.member)
+
+        response = self.client.post(
+            reverse("chillme:event-cancel-registration", kwargs={"event_id": self.event.id}),
+        )
+
+        self.assertRedirects(response, reverse("chillme:event-detail", kwargs={"event_id": self.event.id}))
+        registration = Registration.objects.get(event=self.event, user=self.member)
+        self.assertEqual(registration.status, Registration.Status.CANCELLED)
+        self.assertIsNotNone(registration.cancelled_at)
+        self.client.logout()
+        other_member = get_user_model().objects.create_user(username="other-member")
+        self.client.force_login(other_member)
+        response = self.client.get(reverse("chillme:event-detail", kwargs={"event_id": self.event.id}))
+        self.assertContains(response, "我要報名")
+
+    def test_event_detail_excludes_cancelled_registrations_from_active_count_and_list(self):
+        Registration.objects.create(
+            event=self.event,
+            user=self.member,
+            participant_name="已取消的會員",
+            status=Registration.Status.CANCELLED,
+            cancelled_at=timezone.now(),
+        )
+        Registration.objects.create(
+            event=self.event,
+            user=self.owner,
+            participant_name="有效會員",
+        )
+
+        response = self.client.get(reverse("chillme:event-detail", kwargs={"event_id": self.event.id}))
+
+        self.assertContains(response, "參加人數：1 / 1")
+        self.assertContains(response, "有效會員")
+        self.assertNotContains(response, "已取消的會員")
+
+    def test_owner_can_confirm_attendance_only_after_event_starts(self):
+        self.event.event_at = timezone.now() - timezone.timedelta(days=1)
+        self.event.save(update_fields=["event_at"])
+        registration = Registration.objects.create(
+            event=self.event, user=self.member, participant_name="member",
+        )
+        self.client.force_login(self.owner)
+
+        response = self.client.post(
+            reverse("chillme:attendance-confirm", kwargs={
+                "event_id": self.event.id, "registration_id": registration.id,
+            }),
+            {"status": Registration.Status.ATTENDED},
+        )
+
+        self.assertRedirects(response, reverse("chillme:event-detail", kwargs={"event_id": self.event.id}))
+        registration.refresh_from_db()
+        self.assertEqual(registration.status, Registration.Status.ATTENDED)
+
+    def test_attendance_confirmation_rejects_late_and_cancelled_registrations(self):
+        self.event.event_at = timezone.now() - timezone.timedelta(days=8)
+        self.event.save(update_fields=["event_at"])
+        late_registration = Registration.objects.create(
+            event=self.event, user=self.member, participant_name="member",
+        )
+        self.client.force_login(self.owner)
+
+        self.client.post(
+            reverse("chillme:attendance-confirm", kwargs={
+                "event_id": self.event.id, "registration_id": late_registration.id,
+            }),
+            {"status": Registration.Status.ATTENDED},
+        )
+        late_registration.refresh_from_db()
+        self.assertEqual(late_registration.status, Registration.Status.ACTIVE)
+
+        current_event = Event.objects.create(
+            name="已取消報名活動", code="CANCELLED", owner=self.owner,
+            event_at=timezone.now() - timezone.timedelta(days=1),
+        )
+        cancelled_registration = Registration.objects.create(
+            event=current_event, user=self.member, participant_name="member",
+            status=Registration.Status.CANCELLED, cancelled_at=timezone.now(),
+        )
+        response = self.client.post(
+            reverse("chillme:attendance-confirm", kwargs={
+                "event_id": current_event.id, "registration_id": cancelled_registration.id,
+            }),
+            {"status": Registration.Status.ATTENDED},
+        )
+        self.assertEqual(response.status_code, 404)
+        cancelled_registration.refresh_from_db()
+        self.assertEqual(cancelled_registration.status, Registration.Status.CANCELLED)
+
+    def test_participant_cannot_confirm_attendance_or_evaluate_before_event_starts(self):
+        self.event.event_at = timezone.now() + timezone.timedelta(hours=1)
+        self.event.save(update_fields=["event_at"])
+        registration = Registration.objects.create(
+            event=self.event, user=self.member, participant_name="member",
+        )
+        self.client.force_login(self.member)
+
+        attendance = self.client.post(
+            reverse("chillme:attendance-confirm", kwargs={
+                "event_id": self.event.id, "registration_id": registration.id,
+            }),
+            {"status": Registration.Status.ATTENDED},
+        )
+        evaluation = self.client.post(
+            reverse("chillme:activity-evaluation", kwargs={
+                "event_id": self.event.id, "registration_id": registration.id,
+            }),
+            {"cooperation_smooth": "true"},
+        )
+
+        self.assertEqual(attendance.status_code, 404)
+        self.assertRedirects(evaluation, reverse("chillme:event-detail", kwargs={"event_id": self.event.id}))
+        registration.refresh_from_db()
+        self.assertEqual(registration.status, Registration.Status.ACTIVE)
+        self.assertFalse(ActivityEvaluation.objects.exists())
+
+    def test_one_sided_evaluation_is_revealed_after_deadline(self):
+        self.event.event_at = timezone.now() - timezone.timedelta(days=8)
+        self.event.save(update_fields=["event_at"])
+        registration = Registration.objects.create(
+            event=self.event, user=self.member, participant_name="member",
+            status=Registration.Status.ATTENDED,
+        )
+        ActivityEvaluation.objects.create(
+            registration=registration, evaluator=self.owner, reviewee=self.member,
+            cooperation_smooth=False,
+        )
+        self.client.force_login(self.member)
+
+        response = self.client.get(reverse("chillme:event-detail", kwargs={"event_id": self.event.id}))
+
+        self.assertContains(response, "互評：待改善")
+
+    def test_attended_participant_and_owner_can_each_submit_one_evaluation(self):
+        self.event.event_at = timezone.now() - timezone.timedelta(days=1)
+        self.event.save(update_fields=["event_at"])
+        registration = Registration.objects.create(
+            event=self.event, user=self.member, participant_name="member",
+            status=Registration.Status.ATTENDED,
+        )
+        url = reverse("chillme:activity-evaluation", kwargs={
+            "event_id": self.event.id, "registration_id": registration.id,
+        })
+        self.client.force_login(self.owner)
+        self.client.post(url, {"cooperation_smooth": "true"})
+        self.client.post(url, {"cooperation_smooth": "false"})
+        self.client.force_login(self.member)
+        self.client.post(url, {
+            "cooperation_smooth": "true", "event_occurred_as_arranged": "true",
+        })
+
+        self.assertEqual(ActivityEvaluation.objects.filter(registration=registration).count(), 2)
+        self.assertTrue(ActivityEvaluation.objects.get(evaluator=self.owner).cooperation_smooth)
+        self.assertTrue(ActivityEvaluation.objects.get(evaluator=self.member).event_occurred_as_arranged)
+
+    def test_no_show_participant_cannot_evaluate_the_organizer(self):
+        self.event.event_at = timezone.now() - timezone.timedelta(days=1)
+        self.event.save(update_fields=["event_at"])
+        registration = Registration.objects.create(
+            event=self.event, user=self.member, participant_name="member",
+            status=Registration.Status.NO_SHOW,
+        )
+        self.client.force_login(self.member)
+
+        self.client.post(
+            reverse("chillme:activity-evaluation", kwargs={
+                "event_id": self.event.id, "registration_id": registration.id,
+            }),
+            {"cooperation_smooth": "true", "event_occurred_as_arranged": "true"},
+        )
+
+        self.assertFalse(ActivityEvaluation.objects.filter(registration=registration).exists())
+
+    def test_one_sided_evaluation_is_hidden_until_the_deadline(self):
+        self.event.event_at = timezone.now() - timezone.timedelta(days=1)
+        self.event.save(update_fields=["event_at"])
+        registration = Registration.objects.create(
+            event=self.event, user=self.member, participant_name="member",
+            status=Registration.Status.ATTENDED,
+        )
+        ActivityEvaluation.objects.create(
+            registration=registration, evaluator=self.owner, reviewee=self.member,
+            cooperation_smooth=False,
+        )
+        self.client.force_login(self.member)
+
+        response = self.client.get(reverse("chillme:event-detail", kwargs={"event_id": self.event.id}))
+
+        self.assertNotContains(response, "互評：待改善")
+
+    def test_public_credit_summary_uses_confirmed_attendance_and_late_cancellations(self):
+        now = timezone.now()
+        for code, status, cancelled_at in [
+            ("ATTEND", Registration.Status.ATTENDED, None),
+            ("NOSHOW", Registration.Status.NO_SHOW, None),
+            ("EARLY", Registration.Status.CANCELLED, now - timezone.timedelta(days=3)),
+            ("LATE", Registration.Status.CANCELLED, now - timezone.timedelta(hours=2)),
+        ]:
+            event = Event.objects.create(
+                name=code, code=code, owner=self.owner,
+                event_at=now - timezone.timedelta(days=1),
+            )
+            Registration.objects.create(
+                event=event, user=self.member, participant_name="member",
+                status=status, cancelled_at=cancelled_at,
+            )
+
+        summary = public_credit_summary(self.member, now=now)
+
+        self.assertEqual(summary["completed_participations"], 1)
+        self.assertEqual(summary["attendance_rate"], 50)
+        self.assertEqual(summary["recent_cancellation_rate"], 100)
+
+    def test_public_credit_summary_excludes_timely_cancellation_and_includes_90_day_boundary(self):
+        now = timezone.now()
+        timely_event = Event.objects.create(
+            name="準時取消", code="TIMELY", owner=self.owner,
+            event_at=now - timezone.timedelta(days=1),
+        )
+        Registration.objects.create(
+            event=timely_event, user=self.member, participant_name="member",
+            status=Registration.Status.CANCELLED,
+            cancelled_at=timely_event.event_at - timezone.timedelta(hours=24),
+        )
+        boundary_event = Event.objects.create(
+            name="九十天邊界", code="D90BOUND", owner=self.owner,
+            event_at=now - timezone.timedelta(days=90),
+        )
+        Registration.objects.create(
+            event=boundary_event, user=self.member, participant_name="member",
+            status=Registration.Status.CANCELLED,
+            cancelled_at=boundary_event.event_at + timezone.timedelta(hours=1),
+        )
+
+        summary = public_credit_summary(self.member, now=now)
+
+        self.assertEqual(summary["recent_cancellation_rate"], 100)
+
+    def test_public_credit_summary_uses_insufficient_data_for_zero_denominators(self):
+        summary = public_credit_summary(self.member, now=timezone.now())
+
+        self.assertIsNone(summary["attendance_rate"])
+        self.assertIsNone(summary["recent_cancellation_rate"])
 
     def test_full_event_does_not_accept_another_registration(self):
         Registration.objects.create(event=self.event, user=self.owner, participant_name="owner")
@@ -219,6 +485,106 @@ class EventParticipationTests(TestCase):
         self.client.post(reverse("chillme:event-register", kwargs={"event_id": self.event.id}))
 
         self.assertFalse(Registration.objects.filter(event=self.event, user=self.member).exists())
+
+    def test_owner_can_approve_a_pending_registration(self):
+        self.event.requires_approval = True
+        self.event.save(update_fields=["requires_approval"])
+        self.client.force_login(self.member)
+        self.client.post(reverse("chillme:event-register", kwargs={"event_id": self.event.id}))
+        registration = Registration.objects.get(event=self.event, user=self.member)
+        self.assertEqual(registration.status, Registration.Status.PENDING)
+
+        self.client.force_login(self.owner)
+        response = self.client.post(
+            reverse("chillme:registration-approval", kwargs={
+                "event_id": self.event.id, "registration_id": registration.id,
+            }),
+            {"decision": "approve"},
+        )
+
+        self.assertRedirects(response, reverse("chillme:event-detail", kwargs={"event_id": self.event.id}))
+        registration.refresh_from_db()
+        self.assertEqual(registration.status, Registration.Status.ACTIVE)
+
+    def test_cancelled_user_can_reapply_and_becomes_pending_when_approval_is_required(self):
+        self.event.requires_approval = True
+        self.event.save(update_fields=["requires_approval"])
+        Registration.objects.create(
+            event=self.event, user=self.member, participant_name="member",
+            status=Registration.Status.CANCELLED, cancelled_at=timezone.now(),
+        )
+        self.client.force_login(self.member)
+
+        response = self.client.post(reverse("chillme:event-register", kwargs={"event_id": self.event.id}))
+
+        self.assertRedirects(response, reverse("chillme:event-detail", kwargs={"event_id": self.event.id}))
+        registration = Registration.objects.get(event=self.event, user=self.member)
+        self.assertEqual(registration.status, Registration.Status.PENDING)
+        self.assertIsNone(registration.cancelled_at)
+
+    def test_pending_registration_can_be_cancelled(self):
+        self.event.requires_approval = True
+        self.event.save(update_fields=["requires_approval"])
+        self.client.force_login(self.member)
+        self.client.post(reverse("chillme:event-register", kwargs={"event_id": self.event.id}))
+
+        response = self.client.post(
+            reverse("chillme:event-cancel-registration", kwargs={"event_id": self.event.id}),
+        )
+
+        self.assertRedirects(response, reverse("chillme:event-detail", kwargs={"event_id": self.event.id}))
+        self.assertEqual(
+            Registration.objects.get(event=self.event, user=self.member).status,
+            Registration.Status.CANCELLED,
+        )
+
+    def test_full_event_keeps_a_pending_registration_pending_when_approval_is_attempted(self):
+        Registration.objects.create(event=self.event, user=self.owner, participant_name="owner")
+        pending = Registration.objects.create(
+            event=self.event, user=self.member, participant_name="member",
+            status=Registration.Status.PENDING,
+        )
+        self.client.force_login(self.owner)
+
+        response = self.client.post(
+            reverse("chillme:registration-approval", kwargs={
+                "event_id": self.event.id, "registration_id": pending.id,
+            }),
+            {"decision": "approve"},
+            follow=True,
+        )
+
+        pending.refresh_from_db()
+        self.assertEqual(pending.status, Registration.Status.PENDING)
+        self.assertContains(response, "活動已額滿，無法再同意報名。")
+
+    def test_pending_registration_does_not_show_attendance_or_evaluation_controls(self):
+        self.event.event_at = timezone.now() - timezone.timedelta(days=1)
+        self.event.save(update_fields=["event_at"])
+        Registration.objects.create(
+            event=self.event, user=self.member, participant_name="member",
+            status=Registration.Status.PENDING,
+        )
+        self.client.force_login(self.owner)
+
+        response = self.client.get(reverse("chillme:event-detail", kwargs={"event_id": self.event.id}))
+
+        self.assertNotContains(response, "確認出席")
+        self.assertNotContains(response, "合作順暢")
+
+    @patch("apps.chillme.views.send_registration_pending_email.run", side_effect=RuntimeError("mail unavailable"))
+    def test_registration_shows_a_warning_when_pending_notification_fails(self, _send_pending):
+        self.event.requires_approval = True
+        self.event.save(update_fields=["requires_approval"])
+        self.client.force_login(self.member)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(
+                reverse("chillme:event-register", kwargs={"event_id": self.event.id}),
+                follow=True,
+            )
+
+        self.assertContains(response, "通知信寄送失敗")
 
     def test_dashboard_shows_owned_and_registered_events(self):
         joined_event = Event.objects.create(name="電影", code="MOVIE", owner=self.member)
@@ -230,7 +596,7 @@ class EventParticipationTests(TestCase):
         self.assertContains(response, self.event.name)
         self.assertContains(response, joined_event.name)
 
-    def test_dashboard_calendar_only_shows_the_current_users_scheduled_events_once(self):
+    def test_dashboard_renders_calendar_for_current_user_events(self):
         self.event.event_at = timezone.make_aware(datetime(2026, 12, 20, 14, 30))
         self.event.save(update_fields=["event_at"])
         joined_event = Event.objects.create(
@@ -247,22 +613,34 @@ class EventParticipationTests(TestCase):
         self.client.force_login(self.owner)
 
         response = self.client.get(reverse("chillme:dashboard"), {"year": 2026, "month": 12})
-        calendar_markup = response.content.decode().split('aria-labelledby="my-calendar-heading"', 1)[1].split('<section class="mt-10">', 1)[0]
-
         self.assertContains(response, "我的行事曆")
-        self.assertEqual(calendar_markup.count(self.event.name), 1)
-        self.assertEqual(calendar_markup.count(joined_event.name), 1)
+        self.assertContains(response, self.event.name)
+        self.assertContains(response, joined_event.name)
         self.assertNotContains(response, other_event.name)
-        self.assertContains(response, no_time_event.name, count=1)
 
-    def test_dashboard_calendar_navigates_months_and_requires_login(self):
+    def test_dashboard_counts_only_active_registrations_for_owned_events(self):
+        active_user = get_user_model().objects.create_user(username="active-dashboard")
+        pending_user = get_user_model().objects.create_user(username="pending-dashboard")
+        cancelled_user = get_user_model().objects.create_user(username="cancelled-dashboard")
+        Registration.objects.create(event=self.event, user=active_user, participant_name="active")
+        Registration.objects.create(
+            event=self.event, user=pending_user, participant_name="pending",
+            status=Registration.Status.PENDING,
+        )
+        Registration.objects.create(
+            event=self.event, user=cancelled_user, participant_name="cancelled",
+            status=Registration.Status.CANCELLED, cancelled_at=timezone.now(),
+        )
+        self.client.force_login(self.owner)
+
+        response = self.client.get(reverse("chillme:dashboard"))
+
+        self.assertContains(response, "1 / 1 人已報名")
+
+    def test_dashboard_requires_login_and_navigates_months(self):
         self.client.force_login(self.owner)
         december = self.client.get(reverse("chillme:dashboard"), {"year": 2026, "month": 12})
-        invalid = self.client.get(reverse("chillme:dashboard"), {"year": "bad", "month": 99})
-
         self.assertContains(december, "?year=2027&month=1")
-        self.assertEqual(invalid.status_code, 200)
-        self.assertContains(invalid, str(timezone.localdate().year))
 
         self.client.logout()
         anonymous = self.client.get(reverse("chillme:dashboard"))

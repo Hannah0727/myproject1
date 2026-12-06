@@ -6,6 +6,7 @@
 {% block content %}
 
     <main class="mx-auto max-w-2xl px-6 py-12">
+        {% if messages %}{% for message in messages %}<p class="mb-4 rounded-lg bg-[#F9E8F1] p-3 font-semibold text-[var(--site-primary-dark)]">{{ message }}</p>{% endfor %}{% endif %}
 
         <a href="/"
            class="text-sm font-medium text-[var(--site-primary)] hover:underline">
@@ -32,14 +33,14 @@
 
                 <p>活動時間：{{ event.event_at|date:"Y/m/d H:i"|default:"尚未設定" }}</p>
                 <p>活動地點：{{ event.location|default:"尚未設定" }}</p>
-                <p>參加人數：{{ event.registrations.count }}{% if event.capacity %} / {{ event.capacity }}{% endif %}</p>
+                <p>參加人數：{{ active_registrations|length }}{% if event.capacity %} / {{ event.capacity }}{% endif %}</p>
 
                 <!-- Week 7：活動建立者 -->
                 <p>
                     建立者：
-                    <span class="font-medium text-[var(--site-primary-dark)]">
+                    <a href="{% url 'chillme:activity-credit' event.owner.id %}" class="font-medium text-[var(--site-primary-dark)] hover:underline">
                         {{ event.owner.profile.display_name|default:event.owner.username }}
-                    </span>
+                    </a>
                 </p>
 
             </div>
@@ -54,13 +55,16 @@
 
             <div class="rounded-xl bg-slate-50 p-5">
                 {% if user.is_authenticated %}
-                    {% if is_registered %}
-                        <p class="font-semibold text-green-700">你已經報名這場活動。</p>
+                    {% if is_pending %}
+                        <p class="font-semibold text-amber-700">你的報名正在等待主辦審核。</p>
+                        <form method="post" action="{% url 'chillme:event-cancel-registration' event.id %}" class="mt-3">{% csrf_token %}<button type="submit" class="rounded-lg border border-slate-300 px-4 py-2 text-sm font-semibold hover:bg-white">取消申請</button></form>
+                    {% elif is_registered %}
+                        <p class="font-semibold text-green-700">報名成功！你已是正式參加者。</p>
                         <form method="post" action="{% url 'chillme:event-cancel-registration' event.id %}" class="mt-3">{% csrf_token %}<button type="submit" class="rounded-lg border border-slate-300 px-4 py-2 text-sm font-semibold hover:bg-white">取消報名</button></form>
                     {% elif is_full %}
                         <p class="font-semibold text-slate-600">這場活動已額滿。</p>
                     {% else %}
-                        <form method="post" action="{% url 'chillme:event-register' event.id %}">{% csrf_token %}<button type="submit" class="site-button site-button--primary !rounded-lg">我要參加</button></form>
+                        <form method="post" action="{% url 'chillme:event-register' event.id %}">{% csrf_token %}<button type="submit" class="site-button site-button--primary !rounded-lg">我要報名</button></form>
                     {% endif %}
                 {% else %}
                     <a href="{% url 'account_login' %}?next={{ request.path }}" class="site-button site-button--primary !rounded-lg">登入後報名</a>
@@ -74,7 +78,10 @@
                 LINE 群組資訊
             </h2>
 
-            {% if event.line_group %}
+            {% if event.line_group_url %}
+                <a href="{{ event.line_group_url }}" target="_blank" rel="noopener noreferrer" class="site-button site-button--primary mt-4 inline-block !rounded-lg">加入 LINE 群組</a>
+
+            {% elif event.line_group %}
 
                 <p class="mt-4">
                     群組名稱：{{ event.line_group.display_name }}
@@ -134,18 +141,51 @@
 
             <ul class="mt-4 divide-y divide-slate-200">
 
-                {% for registration in event.registrations.all %}
+                {% for registration in credit_registrations %}
 
                     <li class="py-4">
 
                         <p class="font-medium text-slate-800">
-                            {{ registration.participant_name }}
+                            {% if registration.user %}<a class="hover:underline" href="{% url 'chillme:activity-credit' registration.user.id %}">{{ registration.participant_name }}</a>{% else %}{{ registration.participant_name }}{% endif %}
                         </p>
 
                         <p class="mt-1 text-sm text-slate-500">
                             報名時間：
                             {{ registration.created_at|date:"Y/m/d H:i" }}
                         </p>
+                        {% if user == event.owner and credit_window_open and registration.user and registration.status == "active" %}
+                            <form method="post" action="{% url 'chillme:attendance-confirm' event.id registration.id %}" class="mt-2">{% csrf_token %}
+                                <button name="status" value="attended" type="submit">確認出席</button>
+                                <button name="status" value="no_show" type="submit">標記未出席</button>
+                            </form>
+                        {% endif %}
+                        {% if user == event.owner and registration.status == "pending" %}
+                            <form method="post" action="{% url 'chillme:registration-approval' event.id registration.id %}" class="mt-2">{% csrf_token %}
+                                <button name="decision" value="approve" type="submit">同意報名</button>
+                                <button name="decision" value="reject" type="submit">拒絕報名</button>
+                            </form>
+                        {% endif %}
+                        {% if credit_window_open and registration.user %}
+                            {% if user == event.owner and registration.status == "attended" or user == event.owner and registration.status == "no_show" %}
+                                <form method="post" action="{% url 'chillme:activity-evaluation' event.id registration.id %}" class="mt-2">{% csrf_token %}
+                                    <button name="cooperation_smooth" value="true" type="submit">合作順暢</button>
+                                    <button name="cooperation_smooth" value="false" type="submit">合作待改善</button>
+                                </form>
+                            {% elif user == registration.user and registration.status == "attended" %}
+                                <form method="post" action="{% url 'chillme:activity-evaluation' event.id registration.id %}" class="mt-2">{% csrf_token %}
+                                    <label>主辦溝通<select name="cooperation_smooth"><option value="true">順暢</option><option value="false">待改善</option></select></label>
+                                    <label>活動狀況<select name="event_occurred_as_arranged"><option value="true">如約進行</option><option value="false">未如約進行</option></select></label>
+                                    <button type="submit">提交互評</button>
+                                </form>
+                            {% endif %}
+                        {% endif %}
+                        {% if registration.evaluations.all|length == 2 or evaluation_deadline_passed %}
+                            {% for evaluation in registration.evaluations.all %}
+                                {% if evaluation.reviewee == user or evaluation.evaluator == user %}
+                                    <p class="mt-2 text-sm">互評：{% if evaluation.cooperation_smooth %}順暢{% else %}待改善{% endif %}</p>
+                                {% endif %}
+                            {% endfor %}
+                        {% endif %}
 
                     </li>
 

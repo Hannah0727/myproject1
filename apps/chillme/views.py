@@ -1,26 +1,60 @@
 
 import calendar
+import logging
 from datetime import datetime, time, timedelta
 from hashlib import sha256
 
+from django.contrib.auth import get_user_model
 from django.contrib.auth.mixins import LoginRequiredMixin
+from django.contrib import messages
 from django.core.cache import cache
 from django.core.exceptions import ObjectDoesNotExist
 from django.core.paginator import EmptyPage, PageNotAnInteger, Paginator
 from django.db import IntegrityError, transaction
-from django.db.models import Count, Q
+from django.db.models import Count, F, Q
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.views import View
 from django.utils import timezone
 
-from .models import Event, PersonalScheduleEntry, Registration, Tag
-from .tasks import send_registration_confirmation
+from .models import ActivityEvaluation, Event, PersonalScheduleEntry, Registration, Tag
+from apps.accounts.models import UserProfile
+from .tasks import send_registration_confirmation, send_registration_pending_email
 
 
 EVENT_LIST_CACHE_VERSION_KEY = "chillme:event-list:version"
 EVENT_LIST_CACHE_KEY_PREFIX = "chillme:event-list:data-v2"
+CREDIT_WINDOW = timedelta(days=7)
+logger = logging.getLogger(__name__)
+
+
+def credit_window_is_open(event, now=None):
+    now = now or timezone.now()
+    return event.event_at is not None and event.event_at <= now <= event.event_at + CREDIT_WINDOW
+
+
+def public_credit_summary(user, now=None):
+    now = now or timezone.now()
+    confirmed = Registration.objects.filter(user=user, status__in=[
+        Registration.Status.ATTENDED, Registration.Status.NO_SHOW,
+    ])
+    attended = confirmed.filter(status=Registration.Status.ATTENDED).count()
+    attendance_total = confirmed.count()
+    recent_start = now - timedelta(days=90)
+    recent = Registration.objects.filter(user=user, event__event_at__gte=recent_start, event__event_at__lte=now)
+    late_cancelled = recent.filter(
+        status=Registration.Status.CANCELLED,
+        cancelled_at__gt=F("event__event_at") - timedelta(hours=24),
+    )
+    active_started = recent.filter(status=Registration.Status.ACTIVE)
+    cancellation_total = late_cancelled.count() + active_started.count()
+    return {
+        "completed_participations": attended,
+        "attendance_rate": (attended / attendance_total * 100) if attendance_total else None,
+        "recent_cancellation_rate": (late_cancelled.count() / cancellation_total * 100) if cancellation_total else None,
+        "organized_event_count": Event.objects.filter(owner=user, event_at__lte=now).count(),
+    }
 
 
 def get_event_list_cache_version():
@@ -60,16 +94,30 @@ class EventDetailView(View):
         event = get_object_or_404(
             Event.objects
             .select_related("line_group", "owner")
-            .prefetch_related("registrations", "tags"),
+            .prefetch_related("registrations__evaluations", "tags"),
             id=event_id,
+        )
+        my_registration = (
+            event.registrations.filter(user=request.user).first()
+            if request.user.is_authenticated else None
         )
         return render(
             request,
             "chillme/event_detail.html",
             {
                 "event": event,
-                "is_registered": request.user.is_authenticated and event.registrations.filter(user=request.user).exists(),
-                "is_full": event.capacity is not None and event.registrations.count() >= event.capacity,
+                "active_registrations": event.registrations.filter(status=Registration.Status.ACTIVE),
+                "credit_registrations": event.registrations.exclude(status=Registration.Status.CANCELLED),
+                "credit_window_open": credit_window_is_open(event),
+                "evaluation_deadline_passed": event.event_at is not None and timezone.now() > event.event_at + CREDIT_WINDOW,
+                "is_registered": request.user.is_authenticated and event.registrations.filter(
+                    user=request.user,
+                    status=Registration.Status.ACTIVE,
+                ).exists(),
+                "is_pending": my_registration is not None and my_registration.status == Registration.Status.PENDING,
+                "is_full": event.capacity is not None and event.registrations.filter(
+                    status=Registration.Status.ACTIVE,
+                ).count() >= event.capacity,
             },
         )
 
@@ -78,11 +126,14 @@ class EventListView(View):
     def get(self, request):
         keyword = request.GET.get("q", "").strip()
         events = Event.objects.select_related("owner").annotate(
-            registration_count=Count("registrations"),
+            registration_count=Count(
+                "registrations",
+                filter=Q(registrations__status=Registration.Status.ACTIVE),
+            ),
         ).order_by("-created_at")
 
         if keyword:
-            events = events.filter(name__icontains=keyword)
+            events = events.filter(Q(name__icontains=keyword) | Q(tags__name__icontains=keyword)).distinct()
 
         context = {
             "events": events,
@@ -120,11 +171,14 @@ class EventListDataView(View):
                 return JsonResponse(cached_payload)
 
         events = Event.objects.select_related("owner").annotate(
-            registration_count=Count("registrations"),
+            registration_count=Count(
+                "registrations",
+                filter=Q(registrations__status=Registration.Status.ACTIVE),
+            ),
         ).order_by("-created_at")
 
         if keyword:
-            events = events.filter(name__icontains=keyword)
+            events = events.filter(Q(name__icontains=keyword) | Q(tags__name__icontains=keyword)).distinct()
 
         paginator = Paginator(events, self.page_size)
 
@@ -210,6 +264,8 @@ class EventCreateView(LoginRequiredMixin, View):
         event_at = request.POST.get("event_at", "").strip()
         location = request.POST.get("location", "").strip()
         capacity = request.POST.get("capacity", "").strip()
+        requires_approval = request.POST.get("requires_approval") == "on"
+        line_group_url = request.POST.get("line_group_url", "").strip()
         selected_tag_ids = request.POST.getlist("tags")
 
         context = {
@@ -276,6 +332,8 @@ class EventCreateView(LoginRequiredMixin, View):
             event_at=event_at_value,
             location=location,
             capacity=capacity_value,
+            requires_approval=requires_approval,
+            line_group_url=line_group_url,
         )
 
         event.tags.set(selected_tags)
@@ -288,34 +346,170 @@ class EventCreateView(LoginRequiredMixin, View):
 
 class EventRegistrationView(LoginRequiredMixin, View):
     def post(self, request, event_id):
+        notification = None
         with transaction.atomic():
             event = get_object_or_404(Event.objects.select_for_update(), id=event_id)
-            if event.capacity is not None and event.registrations.count() >= event.capacity:
+            if event.capacity is not None and event.registrations.filter(
+                status=Registration.Status.ACTIVE,
+            ).count() >= event.capacity:
+                messages.error(request, "這場活動已額滿。")
                 return redirect("chillme:event-detail", event_id=event.id)
             try:
                 try:
                     participant_name = request.user.profile.display_name or request.user.username
                 except ObjectDoesNotExist:
                     participant_name = request.user.username
-                Registration.objects.create(
-                    event=event,
-                    user=request.user,
-                    participant_name=participant_name,
+                desired_status = (
+                    Registration.Status.PENDING
+                    if event.requires_approval else Registration.Status.ACTIVE
                 )
-                transaction.on_commit(
-                    lambda event_id=event.id, user_id=request.user.id: (
-                        send_registration_confirmation.delay(event_id, user_id)
+                existing = Registration.objects.filter(event=event, user=request.user).first()
+                if existing and existing.status == Registration.Status.CANCELLED:
+                    existing.participant_name = participant_name
+                    existing.status = desired_status
+                    existing.cancelled_at = None
+                    existing.save(update_fields=["participant_name", "status", "cancelled_at"])
+                elif existing:
+                    messages.info(request, "你已經送出過這場活動的報名。")
+                    return redirect("chillme:event-detail", event_id=event.id)
+                else:
+                    Registration.objects.create(
+                        event=event,
+                        user=request.user,
+                        participant_name=participant_name,
+                        status=desired_status,
                     )
-                )
+                notification = (event.id, request.user.id, event.requires_approval)
+                if event.requires_approval:
+                    messages.success(request, "報名已送出，正在等待主辦審核。")
+                else:
+                    messages.success(request, "報名成功！你已是正式參加者。")
             except IntegrityError:
-                pass
+                messages.info(request, "你已經送出過這場活動的報名。")
+        if notification:
+            event_id, user_id, requires_approval = notification
+            try:
+                if requires_approval:
+                    send_registration_pending_email.run(event_id, user_id)
+                else:
+                    send_registration_confirmation.run(event_id, user_id)
+            except Exception:
+                logger.exception("Unable to send registration notification")
+                messages.warning(request, "報名已完成，但通知信寄送失敗，請稍後到個人中心確認狀態。")
         return redirect("chillme:event-detail", event_id=event_id)
 
 
 class EventRegistrationCancelView(LoginRequiredMixin, View):
     def post(self, request, event_id):
-        Registration.objects.filter(event_id=event_id, user=request.user).delete()
+        Registration.objects.filter(
+            event_id=event_id,
+            user=request.user,
+            status__in=[Registration.Status.PENDING, Registration.Status.ACTIVE],
+        ).update(
+            status=Registration.Status.CANCELLED,
+            cancelled_at=timezone.now(),
+        )
         return redirect("chillme:event-detail", event_id=event_id)
+
+
+class RegistrationApprovalView(LoginRequiredMixin, View):
+    def post(self, request, event_id, registration_id):
+        with transaction.atomic():
+            event = get_object_or_404(
+                Event.objects.select_for_update(), id=event_id, owner=request.user,
+            )
+            registration = get_object_or_404(
+                Registration.objects.select_for_update(),
+                id=registration_id, event=event, status=Registration.Status.PENDING,
+            )
+            if request.POST.get("decision") == "approve" and (
+                event.capacity is None or event.registrations.filter(status=Registration.Status.ACTIVE).count() < event.capacity
+            ):
+                registration.status = Registration.Status.ACTIVE
+                registration.save(update_fields=["status"])
+                try:
+                    send_registration_confirmation.run(event.id, registration.user_id)
+                except Exception:
+                    logger.exception("Unable to send registration approval notification")
+                    messages.warning(request, "已同意報名，但通知信寄送失敗。")
+            elif request.POST.get("decision") == "approve":
+                messages.error(request, "活動已額滿，無法再同意報名。")
+            elif request.POST.get("decision") == "reject":
+                registration.status = Registration.Status.CANCELLED
+                registration.cancelled_at = timezone.now()
+                registration.save(update_fields=["status", "cancelled_at"])
+        return redirect("chillme:event-detail", event_id=event_id)
+
+
+class AttendanceConfirmView(LoginRequiredMixin, View):
+    def post(self, request, event_id, registration_id):
+        event = get_object_or_404(Event, id=event_id, owner=request.user)
+        registration = get_object_or_404(
+            Registration, id=registration_id, event=event, status=Registration.Status.ACTIVE,
+        )
+        status = request.POST.get("status")
+        if credit_window_is_open(event) and status in (
+            Registration.Status.ATTENDED, Registration.Status.NO_SHOW,
+        ):
+            registration.status = status
+            registration.save(update_fields=["status"])
+        return redirect("chillme:event-detail", event_id=event_id)
+
+
+class ActivityEvaluationCreateView(LoginRequiredMixin, View):
+    def post(self, request, event_id, registration_id):
+        event = get_object_or_404(Event, id=event_id)
+        registration = get_object_or_404(Registration, id=registration_id, event=event)
+        if not credit_window_is_open(event):
+            return redirect("chillme:event-detail", event_id=event_id)
+        cooperation = request.POST.get("cooperation_smooth") == "true"
+        if request.user == event.owner and registration.status in (
+            Registration.Status.ATTENDED, Registration.Status.NO_SHOW,
+        ):
+            ActivityEvaluation.objects.get_or_create(
+                registration=registration, evaluator=request.user,
+                defaults={"reviewee": registration.user, "cooperation_smooth": cooperation},
+            )
+        elif request.user == registration.user and registration.status == Registration.Status.ATTENDED:
+            ActivityEvaluation.objects.get_or_create(
+                registration=registration, evaluator=request.user,
+                defaults={
+                    "reviewee": event.owner,
+                    "cooperation_smooth": cooperation,
+                    "event_occurred_as_arranged": request.POST.get("event_occurred_as_arranged") == "true",
+                },
+            )
+        return redirect("chillme:event-detail", event_id=event_id)
+
+
+class ActivityCreditView(View):
+    def get(self, request, user_id):
+        user = get_object_or_404(get_user_model(), id=user_id)
+        return render(request, "chillme/activity_credit.html", {
+            "credit_user": user,
+            "credit_summary": public_credit_summary(user),
+        })
+
+
+class MyProfileView(LoginRequiredMixin, View):
+    template_name = "chillme/profile.html"
+
+    def get_profile(self, user):
+        return UserProfile.objects.get_or_create(user=user)[0]
+
+    def get(self, request):
+        return render(request, self.template_name, {
+            "profile": self.get_profile(request.user),
+            "credit_summary": public_credit_summary(request.user),
+        })
+
+    def post(self, request):
+        profile = self.get_profile(request.user)
+        profile.display_name = request.POST.get("display_name", "").strip()[:50]
+        profile.bio = request.POST.get("bio", "").strip()[:500]
+        profile.avatar_url = request.POST.get("avatar_url", "").strip()
+        profile.save(update_fields=["display_name", "bio", "avatar_url"])
+        return redirect("chillme:my-profile")
 
 
 class DashboardView(LoginRequiredMixin, View):
@@ -360,7 +554,14 @@ class DashboardView(LoginRequiredMixin, View):
             request,
             "chillme/dashboard.html",
             {
-                "owned_events": Event.objects.filter(owner=request.user).prefetch_related("registrations"),
+                "profile": UserProfile.objects.get_or_create(user=request.user)[0],
+                "credit_summary": public_credit_summary(request.user),
+                "owned_events": Event.objects.filter(owner=request.user).annotate(
+                    active_registration_count=Count(
+                        "registrations",
+                        filter=Q(registrations__status=Registration.Status.ACTIVE),
+                    ),
+                ),
                 "registered_events": Event.objects.filter(registrations__user=request.user).distinct(),
                 "calendar_month": current_month,
                 "calendar_weeks": calendar_weeks,

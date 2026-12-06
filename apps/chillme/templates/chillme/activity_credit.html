@@ -1,0 +1,14 @@
+{% extends "core/base.html" %}
+{% block title %}活動信用｜揪命啊{% endblock %}
+{% block content %}
+<main class="mx-auto max-w-2xl px-6 py-12">
+  <section class="rounded-2xl border border-slate-200 bg-white p-8 shadow-sm">
+    <h1 class="text-2xl font-bold">{{ credit_user.profile.display_name|default:credit_user.username }} 的活動信用</h1>
+    <p class="mt-4">完成參與數：{{ credit_summary.completed_participations }}</p>
+    <p>出席率：{% if credit_summary.attendance_rate is None %}資料不足{% else %}{{ credit_summary.attendance_rate|floatformat:0 }}%{% endif %}</p>
+    <p>近 90 天取消率：{% if credit_summary.recent_cancellation_rate is None %}資料不足{% else %}{{ credit_summary.recent_cancellation_rate|floatformat:0 }}%{% endif %}</p>
+    <p>歷史開團數：{{ credit_summary.organized_event_count }}</p>
+    <p class="mt-4 text-sm text-slate-500">出席率僅計入主辦已確認的出席與未出席。取消率僅計入活動前 24 小時內或活動開始後的取消。</p>
+  </section>
+</main>
+{% endblock %}

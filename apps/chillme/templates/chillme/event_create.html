@@ -66,11 +66,16 @@
                 <div>
                     <label for="capacity" class="block text-sm font-medium">人數上限</label>
                     <input type="number" id="capacity" name="capacity" value="{{ capacity|default:'' }}" min="1" required class="mt-2 w-full rounded-lg border border-slate-300 px-4 py-3" placeholder="例如：8">
+                    <label class="mt-4 flex items-center gap-2 text-sm font-medium"><input type="checkbox" name="requires_approval"> 報名需由我審核</label>
                 </div>
 
                 <div>
                     <label for="description" class="block text-sm font-medium">活動說明 <span class="text-slate-500">（選填）</span></label>
                     <textarea id="description" name="description" rows="4" class="mt-2 w-full rounded-lg border border-slate-300 px-4 py-3" placeholder="集合方式、費用或需要準備的東西…">{{ description|default:'' }}</textarea>
+                </div>
+                <div>
+                    <label for="line_group_url" class="block text-sm font-medium">LINE 群組邀請連結 <span class="text-slate-500">（選填）</span></label>
+                    <input type="url" id="line_group_url" name="line_group_url" value="{{ line_group_url|default:'' }}" class="mt-2 w-full rounded-lg border border-slate-300 px-4 py-3" placeholder="https://line.me/R/ti/g/…">
                 </div>
 
                 <!-- 多對多：活動標籤 -->

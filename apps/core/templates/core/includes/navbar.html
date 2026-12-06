@@ -6,7 +6,7 @@
     <div class="flex flex-wrap items-center gap-3 text-sm font-semibold md:gap-5">
       <a class="site-button site-button--secondary !px-4 !py-2" href="{% url 'chillme:event-list' %}">活動列表</a>
       {% if user.is_authenticated %}
-        <a href="{% url 'chillme:dashboard' %}" class="font-bold text-[var(--site-ink)] hover:text-[var(--site-primary)] hover:underline">我的揪團</a>
+        <a href="{% url 'chillme:dashboard' %}" class="font-bold text-[var(--site-ink)] hover:text-[var(--site-primary)] hover:underline">個人中心</a>
         <a class="site-button site-button--primary !px-4 !py-2" href="{% url 'chillme:event-create' %}">發起活動</a>
         <form method="post" action="{% url 'account_logout' %}" class="inline">
           {% csrf_token %}
