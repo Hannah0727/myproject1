@@ -3,19 +3,21 @@
     <a href="{% url 'core:home' %}" class="text-2xl font-black text-[var(--site-primary-dark)]">
       揪命啊<span class="text-[var(--site-accent)]">！</span>
     </a>
-    <div class="flex flex-wrap items-center gap-3 text-sm font-semibold md:gap-5">
-      <a class="site-button site-button--secondary !px-4 !py-2" href="{% url 'chillme:event-list' %}">活動列表</a>
+    <details class="site-menu">
+      <summary class="site-button site-button--primary !px-5 !py-2.5">開始揪團 <span aria-hidden="true">⌄</span></summary>
+      <div class="site-menu__panel">
+        <a href="{% url 'core:home' %}">首頁 <span>→</span></a>
+        <a href="{% url 'chillme:event-list' %}">探索活動 <span>→</span></a>
       {% if user.is_authenticated %}
-        <a href="{% url 'chillme:dashboard' %}" class="font-bold text-[var(--site-ink)] hover:text-[var(--site-primary)] hover:underline">個人中心</a>
-        <a class="site-button site-button--primary !px-4 !py-2" href="{% url 'chillme:event-create' %}">發起活動</a>
-        <form method="post" action="{% url 'account_logout' %}" class="inline">
-          {% csrf_token %}
-          <button type="submit" class="font-bold text-[var(--site-ink)] hover:text-[var(--site-primary)] hover:underline">登出</button>
-        </form>
+        <a href="{% url 'chillme:event-create' %}">發起活動 <span>→</span></a>
+        <a href="{% url 'chillme:club-list' %}">俱樂部 <span>→</span></a>
+        <a href="{% url 'chillme:dashboard' %}">個人中心 <span>→</span></a>
+        <a href="{% url 'chillme:notification-center' %}">通知中心 <span>→</span></a>
       {% else %}
-        <a href="{% url 'account_login' %}" class="font-bold text-[var(--site-ink)] hover:text-[var(--site-primary)] hover:underline">登入</a>
-        <a class="site-button site-button--primary !px-4 !py-2" href="{% url 'account_signup' %}">註冊</a>
+        <a href="{% url 'account_login' %}">登入 <span>→</span></a>
+        <a class="site-menu__signup" href="{% url 'account_signup' %}">建立帳號</a>
       {% endif %}
-    </div>
+      </div>
+    </details>
   </nav>
 </header>

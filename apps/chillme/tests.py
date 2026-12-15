@@ -7,8 +7,11 @@ from django.utils import timezone
 from datetime import datetime
 from unittest.mock import patch
 
-from .models import ActivityEvaluation, Event, PersonalScheduleEntry, Registration
-from .tasks import send_registration_confirmation
+from .models import (
+    ActivityEvaluation, Club, ClubMembership, ClubMonthlyAward, ClubPost,
+    Event, PersonalScheduleEntry, Registration,
+)
+from .tasks import finalize_club_monthly_awards, send_registration_confirmation
 from .views import EVENT_LIST_CACHE_VERSION_KEY, public_credit_summary
 
 
@@ -49,10 +52,10 @@ class EventListDataViewTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         payload = response.json()
-        self.assertEqual(len(payload["items"]), 20)
+        self.assertEqual(len(payload["items"]), 10)
         self.assertEqual(payload["pagination"], {
             "page": 1,
-            "total_pages": 2,
+            "total_pages": 3,
             "total_count": 22,
             "has_previous": False,
             "has_next": True,
@@ -96,7 +99,7 @@ class EventListDataViewTests(TestCase):
             response = self.client.get(data_url)
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(len(response.json()["items"]), 20)
+        self.assertEqual(len(response.json()["items"]), 10)
         mocked_cache.get.assert_called_once()
 
     def test_creating_an_event_advances_the_cache_version_after_commit(self):
@@ -162,8 +165,8 @@ class EventListDataViewTests(TestCase):
         self.assertEqual(payload["query"], "羽球")
         self.assertEqual(payload["pagination"]["page"], 2)
         self.assertEqual(payload["pagination"]["total_count"], 21)
-        self.assertEqual(len(payload["items"]), 1)
-        self.assertEqual(payload["items"][0]["name"], "羽球活動 0")
+        self.assertEqual(len(payload["items"]), 10)
+        self.assertEqual(payload["items"][0]["name"], "羽球活動 10")
 
     def test_normalizes_invalid_and_out_of_range_page_numbers(self):
         data_url = reverse("chillme:event-list-data")
@@ -172,7 +175,7 @@ class EventListDataViewTests(TestCase):
         out_of_range_response = self.client.get(data_url, {"page": 99})
 
         self.assertEqual(invalid_response.json()["pagination"]["page"], 1)
-        self.assertEqual(out_of_range_response.json()["pagination"]["page"], 2)
+        self.assertEqual(out_of_range_response.json()["pagination"]["page"], 3)
 
     def test_returns_an_empty_page_for_a_query_without_matches(self):
         response = self.client.get(
@@ -673,7 +676,7 @@ class EventParticipationTests(TestCase):
         self.client.force_login(self.owner)
         response = self.client.post(
             reverse("chillme:event-create"),
-            {"name": "晨跑", "code": "RUN2026", "event_at": "2026-12-01T08:30", "location": "河濱公園", "capacity": "6", "description": "一起輕鬆跑"},
+            {"name": "晨跑", "code": "RUN2026", "event_at": "2026-12-01T08:30", "location": "河濱公園", "region_type": "taiwan", "region_city": "台北市", "region_district": "大安區", "capacity": "6", "description": "一起輕鬆跑"},
         )
 
         event = Event.objects.get(code="RUN2026")
@@ -704,3 +707,100 @@ class EventParticipationTests(TestCase):
         self.assertEqual(result["sent_count"], 1)
         self.assertEqual(email_message.call_args.kwargs["to"], ["member@example.com"])
         self.assertEqual(email_message.return_value.attach_alternative.call_args.args[1], "text/html")
+
+
+class ClubCommunityTests(TestCase):
+    def setUp(self):
+        user_model = get_user_model()
+        self.leader = user_model.objects.create_user(username="club-leader", password="test-password")
+        self.applicant = user_model.objects.create_user(username="club-applicant", password="test-password")
+        self.outsider = user_model.objects.create_user(username="club-outsider", password="test-password")
+        self.club = Club.objects.create(name="測試俱樂部", leader=self.leader)
+        ClubMembership.objects.create(
+            club=self.club, user=self.leader, status=ClubMembership.Status.ACTIVE,
+        )
+        self.event = Event.objects.create(
+            name="俱樂部限定活動", code="CLUB-ONLY", owner=self.leader,
+            club=self.club, location="測試地點", capacity=8,
+        )
+
+    def test_non_member_cannot_open_or_register_for_club_event(self):
+        self.client.force_login(self.outsider)
+
+        detail = self.client.get(reverse("chillme:event-detail", kwargs={"event_id": self.event.id}))
+        registration = self.client.post(reverse("chillme:event-register", kwargs={"event_id": self.event.id}))
+
+        self.assertEqual(detail.status_code, 404)
+        self.assertRedirects(registration, reverse("chillme:event-list"))
+        self.assertFalse(Registration.objects.filter(event=self.event, user=self.outsider).exists())
+
+    def test_leader_approval_activates_join_request_and_member_can_open_event(self):
+        membership = ClubMembership.objects.create(
+            club=self.club, user=self.applicant, status=ClubMembership.Status.PENDING,
+        )
+        self.client.force_login(self.leader)
+        response = self.client.post(
+            reverse("chillme:club-membership-approval", kwargs={
+                "club_id": self.club.id, "membership_id": membership.id,
+            }),
+            {"decision": "approve"},
+        )
+        self.assertRedirects(response, reverse("chillme:club-detail", kwargs={"club_id": self.club.id}))
+        membership.refresh_from_db()
+        self.assertEqual(membership.status, ClubMembership.Status.ACTIVE)
+
+        self.client.force_login(self.applicant)
+        self.assertEqual(
+            self.client.get(reverse("chillme:event-detail", kwargs={"event_id": self.event.id})).status_code,
+            200,
+        )
+
+    def test_profile_shows_active_club_and_saved_award(self):
+        ClubMembership.objects.create(
+            club=self.club, user=self.applicant, status=ClubMembership.Status.ACTIVE,
+        )
+        ClubMonthlyAward.objects.create(
+            club=self.club, user=self.applicant, month=timezone.localdate().replace(day=1), rank=1, points=28,
+        )
+        self.client.force_login(self.applicant)
+
+        response = self.client.get(reverse("chillme:my-profile"))
+
+        self.assertContains(response, self.club.name)
+        self.assertContains(response, "金牌")
+
+    @patch("django.utils.timezone.localdate", return_value=datetime(2026, 12, 15).date())
+    def test_monthly_awards_keep_first_three_person_snapshot_when_task_retries(self, _localdate):
+        users = [self.applicant]
+        users.extend(
+            get_user_model().objects.create_user(username=f"contributor-{index}")
+            for index in range(2, 5)
+        )
+        november = timezone.make_aware(datetime(2026, 11, 20, 12, 0))
+        for index, user in enumerate(users, 1):
+            post = ClubPost.objects.create(
+                club=self.club, author=user, title=f"貢獻 {index}", content="測試",
+            )
+            ClubPost.objects.filter(id=post.id).update(created_at=november)
+
+        self.assertEqual(finalize_club_monthly_awards.run(), 3)
+        first_snapshot = list(
+            ClubMonthlyAward.objects.filter(club=self.club, month=datetime(2026, 11, 1).date())
+            .order_by("rank").values_list("user_id", "rank", "points")
+        )
+
+        extra = ClubPost.objects.create(
+            club=self.club, author=users[3], title="重跑後的新貢獻", content="測試",
+        )
+        ClubPost.objects.filter(id=extra.id).update(created_at=november)
+
+        self.assertEqual(finalize_club_monthly_awards.run(), 0)
+        self.assertEqual(
+            ClubMonthlyAward.objects.filter(club=self.club, month=datetime(2026, 11, 1).date()).count(),
+            3,
+        )
+        self.assertEqual(
+            list(ClubMonthlyAward.objects.filter(club=self.club, month=datetime(2026, 11, 1).date())
+                 .order_by("rank").values_list("user_id", "rank", "points")),
+            first_snapshot,
+        )

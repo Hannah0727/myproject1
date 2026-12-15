@@ -1,0 +1,11 @@
+.git/
+.venv/
+.uv-cache/
+.env
+__pycache__/
+*.py[cod]
+*.sqlite3
+db.sqlite3
+staticfiles/
+.spectra/
+docs/spectra/

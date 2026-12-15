@@ -1,9 +1,18 @@
 
 from django.conf import settings
+from django.utils import timezone
 from django.db import models
+
+from apps.storage_fields import UserUploadsFileField
 
 
 class UserProfile(models.Model):
+    class Gender(models.TextChoices):
+        FEMALE = "female", "女性"
+        MALE = "male", "男性"
+        NON_BINARY = "non_binary", "非二元／其他"
+        PREFER_NOT_TO_SAY = "private", "不公開"
+
     user = models.OneToOneField(
         settings.AUTH_USER_MODEL,
         on_delete=models.CASCADE,
@@ -24,6 +33,13 @@ class UserProfile(models.Model):
         blank=True,
         verbose_name="頭像網址",
     )
+    avatar = UserUploadsFileField(
+        upload_to="avatars/%Y/%m/",
+        blank=True,
+        verbose_name="頭像",
+    )
+    gender = models.CharField(max_length=12, choices=Gender.choices, blank=True, verbose_name="性別")
+    birth_date = models.DateField(null=True, blank=True, verbose_name="生日")
     interests = models.ManyToManyField(
         "chillme.Tag",
         blank=True,
@@ -37,3 +53,10 @@ class UserProfile(models.Model):
 
     def __str__(self):
         return self.display_name or self.user.username
+
+    @property
+    def age(self):
+        if not self.birth_date:
+            return None
+        today = timezone.localdate()
+        return today.year - self.birth_date.year - ((today.month, today.day) < (self.birth_date.month, self.birth_date.day))

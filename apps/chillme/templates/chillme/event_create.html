@@ -59,6 +59,11 @@
                 </div>
 
                 <div>
+                    <label for="region_type" class="block text-sm font-medium">活動地區</label>
+                    <select id="region_type" name="region_type" class="mt-2 w-full rounded-lg border border-slate-300 px-4 py-3"><option value="taiwan" {% if region_type == "taiwan" %}selected{% endif %}>台灣</option><option value="overseas" {% if region_type == "overseas" %}selected{% endif %}>國外</option><option value="online" {% if region_type == "online" %}selected{% endif %}>線上活動</option></select>
+                    <div class="mt-3 grid gap-3 sm:grid-cols-2"><input name="region_city" value="{{ region_city|default:'' }}" maxlength="40" list="taiwan-city-options" class="rounded-lg border border-slate-300 px-4 py-3" placeholder="縣市／國家，例如台北市、日本"><datalist id="taiwan-city-options"><option value="台北市"><option value="新北市"><option value="基隆市"><option value="桃園市"><option value="新竹市"><option value="新竹縣"><option value="苗栗縣"><option value="台中市"><option value="彰化縣"><option value="南投縣"><option value="雲林縣"><option value="嘉義市"><option value="嘉義縣"><option value="台南市"><option value="高雄市"><option value="屏東縣"><option value="宜蘭縣"><option value="花蓮縣"><option value="台東縣"><option value="澎湖縣"><option value="金門縣"><option value="連江縣"></datalist><input name="region_district" value="{{ region_district|default:'' }}" maxlength="40" class="rounded-lg border border-slate-300 px-4 py-3" placeholder="行政區／城市，例如大安區、東京"></div>
+                </div>
+                <div>
                     <label for="location" class="block text-sm font-medium">活動地點</label>
                     <input type="text" id="location" name="location" value="{{ location|default:'' }}" maxlength="150" required class="mt-2 w-full rounded-lg border border-slate-300 px-4 py-3" placeholder="例如：大安森林公園">
                 </div>
@@ -76,6 +81,10 @@
                 <div>
                     <label for="line_group_url" class="block text-sm font-medium">LINE 群組邀請連結 <span class="text-slate-500">（選填）</span></label>
                     <input type="url" id="line_group_url" name="line_group_url" value="{{ line_group_url|default:'' }}" class="mt-2 w-full rounded-lg border border-slate-300 px-4 py-3" placeholder="https://line.me/R/ti/g/…">
+                </div>
+                <div>
+                    <label for="club" class="block text-sm font-medium">俱樂部活動 <span class="text-slate-500">（選填，僅俱樂部會員可查看）</span></label>
+                    <select id="club" name="club" class="mt-2 w-full rounded-lg border border-slate-300 px-4 py-3"><option value="">公開活動</option>{% for club in clubs %}<option value="{{ club.id }}" {% if club_id|stringformat:"s" == club.id|stringformat:"s" %}selected{% endif %}>{{ club.name }}</option>{% endfor %}</select>
                 </div>
 
                 <!-- 多對多：活動標籤 -->

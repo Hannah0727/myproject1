@@ -2,18 +2,18 @@
 {% load static %}
 {% block title %}揪團活動｜揪命啊{% endblock %}
 {% block content %}
-<main class="mx-auto max-w-2xl px-6 py-12">
+<main class="mx-auto max-w-6xl px-6 py-12">
   <a href="/" class="text-sm font-medium text-[var(--site-primary)] hover:underline">← 回到揪命啊首頁</a>
-  <section class="mt-6 rounded-2xl border border-slate-200 bg-white p-8 shadow-sm">
+  <section class="mt-6 rounded-3xl border border-slate-200 bg-white p-8 shadow-sm">
     <div class="flex flex-wrap items-center justify-between gap-4"><h1 class="text-2xl font-bold text-slate-900">揪命啊｜揪團活動</h1><a href="{% url 'chillme:event-create' %}" class="site-button site-button--primary !rounded-lg !px-4 !py-2 text-sm">＋ 新增活動</a></div>
     <div class="mt-6 flex flex-wrap items-center gap-3 border-b border-slate-200 pb-5">
       {% if user.is_authenticated %}<span class="text-sm font-medium text-slate-600">你好，{{ user.profile.display_name|default:user.username }}！</span><form method="post" action="{% url 'account_logout' %}">{% csrf_token %}<button type="submit" class="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium hover:bg-slate-100">登出</button></form>{% else %}<a href="{% url 'account_signup' %}" class="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium hover:bg-slate-100">註冊</a><a href="{% url 'account_login' %}" class="site-button site-button--primary !rounded-lg !px-4 !py-2 text-sm">登入</a>{% endif %}
     </div>
     <div id="event-list-app" class="mt-6" data-endpoint="{% url 'chillme:event-list-data' %}">
-      <form id="event-search-form" class="flex gap-2"><label class="sr-only" for="event-search-input">搜尋想參加的活動</label><input id="event-search-input" type="search" name="q" value="{{ keyword }}" placeholder="搜尋想參加的活動" class="min-w-0 flex-1 rounded-lg border border-slate-300 px-4 py-3"><button type="submit" class="site-button site-button--primary !rounded-lg !px-4 !py-3">搜尋活動</button></form>
+      <form id="event-search-form" class="grid gap-3 md:grid-cols-[1fr_140px_140px_140px_auto]"><label class="sr-only" for="event-search-input">搜尋想參加的活動</label><input id="event-search-input" type="search" name="q" value="{{ keyword }}" placeholder="搜尋活動或興趣，例如桌遊、羽球" class="min-w-0 rounded-xl border border-slate-300 px-4 py-3"><select id="event-region-input" class="rounded-xl border border-slate-300 px-4 py-3"><option value="">不限地區</option><option value="北部" {% if region == "北部" %}selected{% endif %}>北部</option><option value="中部" {% if region == "中部" %}selected{% endif %}>中部</option><option value="南部" {% if region == "南部" %}selected{% endif %}>南部</option><option value="東部與離島" {% if region == "東部與離島" %}selected{% endif %}>東部與離島</option><option value="國外" {% if region == "國外" %}selected{% endif %}>國外</option><option value="線上" {% if region == "線上" %}selected{% endif %}>線上</option></select><select id="event-tag-input" class="rounded-xl border border-slate-300 px-4 py-3"><option value="">所有興趣</option>{% for item in tags %}<option value="{{ item.name }}" {% if tag == item.name %}selected{% endif %}>{{ item.name }}</option>{% endfor %}</select><select id="event-sort-input" class="rounded-xl border border-slate-300 px-4 py-3"><option value="newest" {% if sort == "newest" %}selected{% endif %}>最新上架</option><option value="soonest" {% if sort == "soonest" %}selected{% endif %}>即將開始</option><option value="popular" {% if sort == "popular" %}selected{% endif %}>最多人參加</option></select><button type="submit" class="site-button site-button--primary !rounded-xl !px-5 !py-3">探索活動</button></form>{% if show_past %}<a class="mt-4 inline-block text-sm font-bold text-slate-500 hover:text-[var(--site-primary)] hover:underline" href="{% url 'chillme:event-list' %}">← 回到最新活動</a>{% else %}<a class="mt-4 inline-block text-sm font-bold text-slate-500 hover:text-[var(--site-primary)] hover:underline" href="?past=1">查看已結束活動 →</a>{% endif %}
       <p id="event-list-status" class="mt-4 text-sm text-slate-500" aria-live="polite"></p>
       <div id="event-list-error" class="mt-4 hidden rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800" role="alert"></div>
-      <ul id="event-list-results" class="mt-6 min-h-48 divide-y divide-slate-200" aria-live="polite"></ul>
+      <ul id="event-list-results" class="mt-6 grid min-h-48 gap-4 md:grid-cols-2 lg:grid-cols-3" aria-live="polite"></ul>
       <nav id="event-list-pagination" class="mt-6 flex items-center justify-between gap-4" aria-label="活動列表分頁"></nav>
     </div>
   </section>

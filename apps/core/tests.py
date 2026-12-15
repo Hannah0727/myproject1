@@ -40,21 +40,20 @@ class HomeViewTests(TestCase):
         )
         self.assertEqual(response.count('data-site-navbar'), 1)
         self.assertIn(f'href="{reverse("core:home")}"', response)
-        self.assertIn(f'href="{reverse("core:home")}#how"', response)
-        self.assertIn(f'href="{reverse("core:home")}#categories"', response)
+        self.assertIn(f'href="{reverse("chillme:event-list")}"', response)
 
     @override_settings(STATIC_URL="/assets/")
-    def test_home_uses_external_stylesheet_and_keeps_key_controls(self):
+    def test_home_uses_shared_stylesheet_and_keeps_key_controls(self):
         response = self.client.get(reverse("core:home"))
 
         self.assertEqual(response.status_code, 200)
         self.assertContains(
             response,
-            f'href="{static("myproject1/css/home.css")}"',
+            f'href="{static("myproject1/css/site.css")}?v=pink-theme-v3"',
         )
         self.assertNotContains(response, "<style>")
         self.assertContains(response, reverse("chillme:event-list"))
-        self.assertContains(response, 'id="homepage-search"')
+        self.assertContains(response, "儲存興趣")
 
     @override_settings(
         STORAGES={
@@ -74,16 +73,14 @@ class HomeViewTests(TestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertContains(response, expected_content)
                 self.assertEqual(response.content.count(b"data-site-navbar"), 1)
-                self.assertContains(response, f'href="{reverse("core:home")}#how"')
+                self.assertContains(response, f'href="{reverse("chillme:event-list")}"')
 
-    def test_login_page_offers_configured_google_login_without_removing_password_login(
+    def test_login_page_keeps_password_login_and_signup_link(
         self,
     ):
         response = self.client.get(reverse("account_login"))
 
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "使用 Google 登入")
-        self.assertContains(response, f'href="{reverse("google_login")}"')
         self.assertContains(response, f'action="{reverse("account_login")}"')
         self.assertContains(response, f'href="{reverse("account_signup")}"')
 
@@ -99,7 +96,7 @@ class HomeViewTests(TestCase):
 
         self.assertContains(anonymous_response, reverse("account_login"))
         self.assertContains(anonymous_response, reverse("account_signup"))
-        self.assertNotContains(anonymous_response, 'action="/accounts/logout/"')
+        self.assertNotContains(anonymous_response, reverse("chillme:dashboard"))
 
         user = get_user_model().objects.create_user(
             username="navbar-user",
@@ -110,9 +107,5 @@ class HomeViewTests(TestCase):
         authenticated_response = self.client.get(reverse("core:home"))
 
         self.assertContains(authenticated_response, reverse("chillme:event-create"))
-        self.assertContains(
-            authenticated_response,
-            f'action="{reverse("account_logout")}"',
-        )
-        self.assertContains(authenticated_response, 'method="post"')
-        self.assertContains(authenticated_response, 'csrfmiddlewaretoken')
+        self.assertContains(authenticated_response, reverse("chillme:club-list"))
+        self.assertContains(authenticated_response, reverse("chillme:dashboard"))

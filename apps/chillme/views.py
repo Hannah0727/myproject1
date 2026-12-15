@@ -1,6 +1,8 @@
 
 import calendar
 import logging
+from collections import defaultdict
+from types import SimpleNamespace
 from datetime import datetime, time, timedelta
 from hashlib import sha256
 
@@ -11,22 +13,85 @@ from django.core.cache import cache
 from django.core.exceptions import ObjectDoesNotExist
 from django.core.paginator import EmptyPage, PageNotAnInteger, Paginator
 from django.db import IntegrityError, transaction
-from django.db.models import Count, F, Q
+from django.db.models import Count, F, Prefetch, Q
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.views import View
 from django.utils import timezone
 
-from .models import ActivityEvaluation, Event, PersonalScheduleEntry, Registration, Tag
+from .models import (ActivityEvaluation, Club, ClubMembership, ClubMessage, ClubMonthlyAward, ClubPhoto,
+                     ClubPost, Event, EventFavorite, EventPhoto, Notification, PersonalScheduleEntry, Registration, Tag)
 from apps.accounts.models import UserProfile
 from .tasks import send_registration_confirmation, send_registration_pending_email
 
 
 EVENT_LIST_CACHE_VERSION_KEY = "chillme:event-list:version"
-EVENT_LIST_CACHE_KEY_PREFIX = "chillme:event-list:data-v2"
+EVENT_LIST_CACHE_KEY_PREFIX = "chillme:event-list:data-v3"
+TAIWAN_CITY_ALIASES = {
+    "台北": "台北市", "台北市": "台北市", "新北": "新北市", "新北市": "新北市",
+    "基隆": "基隆市", "基隆市": "基隆市", "桃園": "桃園市", "桃園市": "桃園市",
+    "新竹": "新竹市", "新竹市": "新竹市", "新竹縣": "新竹縣", "苗栗": "苗栗縣", "苗栗縣": "苗栗縣",
+    "台中": "台中市", "台中市": "台中市", "彰化": "彰化縣", "彰化縣": "彰化縣",
+    "南投": "南投縣", "南投縣": "南投縣", "雲林": "雲林縣", "雲林縣": "雲林縣",
+    "嘉義": "嘉義市", "嘉義市": "嘉義市", "嘉義縣": "嘉義縣", "台南": "台南市", "台南市": "台南市",
+    "高雄": "高雄市", "高雄市": "高雄市", "屏東": "屏東縣", "屏東縣": "屏東縣",
+    "宜蘭": "宜蘭縣", "宜蘭縣": "宜蘭縣", "花蓮": "花蓮縣", "花蓮縣": "花蓮縣",
+    "台東": "台東縣", "台東縣": "台東縣", "澎湖": "澎湖縣", "澎湖縣": "澎湖縣",
+    "金門": "金門縣", "金門縣": "金門縣", "連江": "連江縣", "連江縣": "連江縣", "馬祖": "連江縣",
+}
 CREDIT_WINDOW = timedelta(days=7)
 logger = logging.getLogger(__name__)
+
+
+def club_member_or_404(request, club_id):
+    club = get_object_or_404(Club.objects.select_related("leader"), id=club_id)
+    if request.user != club.leader and not ClubMembership.objects.filter(
+        club=club, user=request.user, status=ClubMembership.Status.ACTIVE
+    ).exists():
+        from django.http import Http404
+        raise Http404("只有俱樂部會員可以查看這個內容。")
+    return club
+
+
+def club_monthly_leaderboard(club):
+    now = timezone.now()
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    points, attendance = defaultdict(int), defaultdict(int)
+    registrations = Registration.objects.filter(
+        event__club=club, event__event_at__gte=month_start, event__event_at__lte=now,
+        status=Registration.Status.ATTENDED, user__isnull=False,
+    ).select_related("user__profile")
+    for registration in registrations:
+        points[registration.user_id] += 10
+        attendance[registration.user_id] += 1
+    for event in Event.objects.filter(club=club, event_at__gte=month_start, event_at__lte=now).select_related("owner__profile"):
+        points[event.owner_id] += 15
+    for photo in ClubPhoto.objects.filter(club=club, created_at__gte=month_start).select_related("uploader__profile"):
+        points[photo.uploader_id] += 3
+    for post in ClubPost.objects.filter(club=club, created_at__gte=month_start).select_related("author__profile"):
+        points[post.author_id] += 3
+    users = {user.id: user for user in get_user_model().objects.filter(id__in=points).select_related("profile")}
+    ranking = []
+    for user_id, score in sorted(points.items(), key=lambda item: (-item[1], item[0])):
+        user = users[user_id]
+        ranking.append({"user": user, "points": score, "attendances": attendance[user_id]})
+    for index, item in enumerate(ranking):
+        item["rank"] = index + 1
+        item["badge"] = ("🥇 金牌" if index == 0 else ("🥈 銀牌" if index == 1 else ("🥉 銅牌" if index == 2 else "")))
+    return ranking
+
+
+def club_leaderboard_preview():
+    examples = [
+        ("小安", 46, 3, "🥇 金牌"),
+        ("阿凱", 31, 2, "🥈 銀牌"),
+        ("Mia", 18, 1, "🥉 銅牌"),
+    ]
+    return [
+        {"rank": index + 1, "user": SimpleNamespace(username=name, profile=SimpleNamespace(display_name=name)), "points": points, "attendances": attendances, "badge": badge}
+        for index, (name, points, attendances, badge) in enumerate(examples)
+    ]
 
 
 def credit_window_is_open(event, now=None):
@@ -76,9 +141,10 @@ def advance_event_list_cache_version():
         pass
 
 
-def event_list_cache_key(version, keyword, page):
-    keyword_hash = sha256(keyword.encode()).hexdigest()
-    return f"{EVENT_LIST_CACHE_KEY_PREFIX}:v{version}:q{keyword_hash}:p{page}"
+def event_list_cache_key(version, keyword, page, *, region="", tag="", sort="newest", show_past=False, user_id=None):
+    filters = f"{keyword}|{region}|{tag}|{sort}|{int(show_past)}|{user_id or 'public'}"
+    filters_hash = sha256(filters.encode()).hexdigest()
+    return f"{EVENT_LIST_CACHE_KEY_PREFIX}:v{version}:f{filters_hash}:p{page}"
 
 
 def normalized_requested_page(value):
@@ -94,9 +160,18 @@ class EventDetailView(View):
         event = get_object_or_404(
             Event.objects
             .select_related("line_group", "owner")
-            .prefetch_related("registrations__evaluations", "tags"),
+            .prefetch_related("registrations__evaluations", "tags", "photos__uploader"),
             id=event_id,
         )
+        if event.club_id and (
+            not request.user.is_authenticated or (
+                request.user != event.club.leader and not ClubMembership.objects.filter(
+                    club=event.club, user=request.user, status=ClubMembership.Status.ACTIVE
+                ).exists()
+            )
+        ):
+            from django.http import Http404
+            raise Http404("這是俱樂部專屬活動。")
         my_registration = (
             event.registrations.filter(user=request.user).first()
             if request.user.is_authenticated else None
@@ -118,6 +193,8 @@ class EventDetailView(View):
                 "is_full": event.capacity is not None and event.registrations.filter(
                     status=Registration.Status.ACTIVE,
                 ).count() >= event.capacity,
+                "can_upload_event_photo": request.user.is_authenticated and (request.user == event.owner or event.registrations.filter(user=request.user, status=Registration.Status.ACTIVE).exists()),
+                "is_favorited": request.user.is_authenticated and EventFavorite.objects.filter(user=request.user, event=event).exists(),
             },
         )
 
@@ -125,15 +202,34 @@ class EventDetailView(View):
 class EventListView(View):
     def get(self, request):
         keyword = request.GET.get("q", "").strip()
+        region = request.GET.get("region", "").strip()
+        tag = request.GET.get("tag", "").strip()
+        show_past = request.GET.get("past") == "1"
         events = Event.objects.select_related("owner").annotate(
             registration_count=Count(
                 "registrations",
                 filter=Q(registrations__status=Registration.Status.ACTIVE),
             ),
         ).order_by("-created_at")
+        if request.user.is_authenticated:
+            events = events.filter(Q(club__isnull=True) | Q(club__leader=request.user) | Q(club__memberships__user=request.user, club__memberships__status=ClubMembership.Status.ACTIVE)).distinct()
+        else:
+            events = events.filter(club__isnull=True)
 
         if keyword:
             events = events.filter(Q(name__icontains=keyword) | Q(tags__name__icontains=keyword)).distinct()
+        region_groups = {"北部": ["台北市", "新北市", "基隆市", "桃園市", "新竹市", "新竹縣", "苗栗縣"], "中部": ["台中市", "彰化縣", "南投縣", "雲林縣"], "南部": ["嘉義市", "嘉義縣", "台南市", "高雄市", "屏東縣"], "東部與離島": ["宜蘭縣", "花蓮縣", "台東縣", "澎湖縣", "金門縣", "連江縣"]}
+        special_regions = {"國外": Event.RegionType.OVERSEAS, "線上": Event.RegionType.ONLINE}
+        if region in region_groups:
+            events = events.filter(region_city__in=region_groups[region])
+        elif region in special_regions:
+            events = events.filter(region_type=special_regions[region])
+        elif region:
+            events = events.filter(Q(region_city__icontains=region) | Q(region_type=region))
+        if show_past:
+            events = events.filter(event_at__lt=timezone.now())
+        else:
+            events = events.filter(Q(event_at__isnull=True) | Q(event_at__gte=timezone.now()))
 
         context = {
             "events": events,
@@ -143,16 +239,20 @@ class EventListView(View):
         return render(
             request,
             "chillme/event_list.html",
-            {"keyword": keyword}
+            {"keyword": keyword, "region": region, "tag": tag, "tags": Tag.objects.all(), "sort": request.GET.get("sort", "newest"), "show_past": show_past}
         )
 
 
 class EventListDataView(View):
-    page_size = 20
+    page_size = 10
 
     def get(self, request):
         keyword = request.GET.get("q", "").strip()
+        region = request.GET.get("region", "").strip()
+        tag = request.GET.get("tag", "").strip()
+        show_past = request.GET.get("past") == "1"
         requested_page = request.GET.get("page", 1)
+        sort = request.GET.get("sort", "newest")
         candidate_page = normalized_requested_page(requested_page)
         cache_version = get_event_list_cache_version()
         cache_key = None
@@ -162,6 +262,8 @@ class EventListDataView(View):
                 cache_version,
                 keyword,
                 candidate_page,
+                region=region, tag=tag, sort=sort, show_past=show_past,
+                user_id=request.user.id if request.user.is_authenticated else None,
             )
             try:
                 cached_payload = cache.get(cache_key)
@@ -176,9 +278,29 @@ class EventListDataView(View):
                 filter=Q(registrations__status=Registration.Status.ACTIVE),
             ),
         ).order_by("-created_at")
+        if request.user.is_authenticated:
+            events = events.filter(Q(club__isnull=True) | Q(club__leader=request.user) | Q(club__memberships__user=request.user, club__memberships__status=ClubMembership.Status.ACTIVE)).distinct()
+        else:
+            events = events.filter(club__isnull=True)
 
         if keyword:
             events = events.filter(Q(name__icontains=keyword) | Q(tags__name__icontains=keyword)).distinct()
+        if tag:
+            events = events.filter(tags__name=tag)
+        region_groups = {"北部": ["台北市", "新北市", "基隆市", "桃園市", "新竹市", "新竹縣", "苗栗縣"], "中部": ["台中市", "彰化縣", "南投縣", "雲林縣"], "南部": ["嘉義市", "嘉義縣", "台南市", "高雄市", "屏東縣"], "東部與離島": ["宜蘭縣", "花蓮縣", "台東縣", "澎湖縣", "金門縣", "連江縣"]}
+        special_regions = {"國外": Event.RegionType.OVERSEAS, "線上": Event.RegionType.ONLINE}
+        if region in region_groups:
+            events = events.filter(region_city__in=region_groups[region])
+        elif region in special_regions:
+            events = events.filter(region_type=special_regions[region])
+        elif region:
+            events = events.filter(Q(region_city__icontains=region) | Q(region_type=region))
+        if sort == "soonest": events = events.order_by("event_at", "-created_at")
+        elif sort == "popular": events = events.order_by("-registration_count", "-created_at")
+        if show_past:
+            events = events.filter(event_at__lt=timezone.now())
+        else:
+            events = events.filter(Q(event_at__isnull=True) | Q(event_at__gte=timezone.now()))
 
         paginator = Paginator(events, self.page_size)
 
@@ -195,6 +317,8 @@ class EventListDataView(View):
                 cache_version,
                 keyword,
                 page.number,
+                region=region, tag=tag, sort=sort, show_past=show_past,
+                user_id=request.user.id if request.user.is_authenticated else None,
             )
             if resolved_cache_key != cache_key:
                 try:
@@ -218,6 +342,7 @@ class EventListDataView(View):
                 "owner_name": owner_name,
                 "event_at": event.event_at.isoformat() if event.event_at else None,
                 "location": event.location,
+                "region": " · ".join(part for part in [event.region_city, event.region_district] if part) or event.get_region_type_display(),
                 "capacity": event.capacity,
                 "registration_count": event.registration_count,
                 "detail_url": reverse(
@@ -254,7 +379,7 @@ class EventCreateView(LoginRequiredMixin, View):
         return render(
             request,
             self.template_name,
-            {"tags": Tag.objects.all()}
+            {"tags": Tag.objects.all(), "clubs": Club.objects.filter(Q(leader=request.user) | Q(memberships__user=request.user, memberships__status=ClubMembership.Status.ACTIVE)).distinct()}
         )
 
     def post(self, request):
@@ -263,10 +388,16 @@ class EventCreateView(LoginRequiredMixin, View):
         description = request.POST.get("description", "").strip()
         event_at = request.POST.get("event_at", "").strip()
         location = request.POST.get("location", "").strip()
+        region_type = request.POST.get("region_type", Event.RegionType.TAIWAN)
+        if region_type not in Event.RegionType.values:
+            region_type = Event.RegionType.TAIWAN
+        region_city = request.POST.get("region_city", "").strip()
+        region_district = request.POST.get("region_district", "").strip()
         capacity = request.POST.get("capacity", "").strip()
         requires_approval = request.POST.get("requires_approval") == "on"
         line_group_url = request.POST.get("line_group_url", "").strip()
         selected_tag_ids = request.POST.getlist("tags")
+        club_id = request.POST.get("club", "").strip()
 
         context = {
             "tags": Tag.objects.all(),
@@ -275,9 +406,17 @@ class EventCreateView(LoginRequiredMixin, View):
             "description": description,
             "event_at": event_at,
             "location": location,
+            "region_type": region_type, "region_city": region_city, "region_district": region_district,
             "capacity": capacity,
-            "selected_tag_ids": selected_tag_ids,
+            "selected_tag_ids": selected_tag_ids, "clubs": Club.objects.filter(Q(leader=request.user) | Q(memberships__user=request.user, memberships__status=ClubMembership.Status.ACTIVE)).distinct(), "club_id": club_id,
         }
+
+        if region_type == Event.RegionType.TAIWAN:
+            region_city = TAIWAN_CITY_ALIASES.get(region_city, "")
+            context["region_city"] = region_city
+            if not region_city:
+                context["error"] = "台灣活動請填寫正確的縣市，例如台北市、新竹縣或花蓮縣。"
+                return render(request, self.template_name, context, status=400)
 
         if not name or not code or not event_at or not location or not capacity:
             context["error"] = "請完整填寫活動名稱、代碼、時間、地點與人數上限。"
@@ -331,9 +470,13 @@ class EventCreateView(LoginRequiredMixin, View):
             description=description,
             event_at=event_at_value,
             location=location,
+            region_type=region_type,
+            region_city=region_city,
+            region_district=region_district,
             capacity=capacity_value,
             requires_approval=requires_approval,
             line_group_url=line_group_url,
+            club=Club.objects.filter(id=club_id).filter(Q(leader=request.user) | Q(memberships__user=request.user, memberships__status=ClubMembership.Status.ACTIVE)).distinct().first() if club_id else None,
         )
 
         event.tags.set(selected_tags)
@@ -344,11 +487,158 @@ class EventCreateView(LoginRequiredMixin, View):
         )
 
 
+class ClubListView(LoginRequiredMixin, View):
+    def get(self, request):
+        clubs = Club.objects.select_related("leader").prefetch_related(
+            Prefetch(
+                "memberships",
+                queryset=ClubMembership.objects.filter(status=ClubMembership.Status.ACTIVE).select_related("user", "user__profile"),
+                to_attr="active_member_list",
+            ),
+            Prefetch(
+                "events",
+                queryset=Event.objects.filter(Q(event_at__isnull=True) | Q(event_at__gte=timezone.now())).order_by("event_at", "-created_at"),
+                to_attr="upcoming_event_list",
+            ),
+        ).annotate(member_count=Count("memberships", filter=Q(memberships__status=ClubMembership.Status.ACTIVE)))
+        return render(request, "chillme/club_list.html", {"clubs": clubs})
+
+
+class ClubCodeLookupView(LoginRequiredMixin, View):
+    def post(self, request):
+        code = request.POST.get("code", "").strip().upper()
+        club = Club.objects.filter(code=code).first()
+        if club:
+            return redirect("chillme:club-detail", club_id=club.id)
+        messages.error(request, "找不到這個俱樂部代碼，請再確認一次。")
+        return redirect("chillme:club-list")
+
+
+class ClubCreateView(LoginRequiredMixin, View):
+    def get(self, request):
+        return render(request, "chillme/club_create.html")
+
+    def post(self, request):
+        name = request.POST.get("name", "").strip()
+        description = request.POST.get("description", "").strip()
+        if not name:
+            messages.error(request, "請填寫俱樂部名稱。")
+            return render(request, "chillme/club_create.html", {"name": name, "description": description}, status=400)
+        if Club.objects.filter(name=name).exists():
+            messages.error(request, "這個俱樂部名稱已被使用。")
+            return render(request, "chillme/club_create.html", {"name": name, "description": description}, status=400)
+        club = Club.objects.create(name=name, description=description, leader=request.user)
+        ClubMembership.objects.create(club=club, user=request.user, status=ClubMembership.Status.ACTIVE)
+        messages.success(request, "俱樂部已建立，你是團長！")
+        return redirect("chillme:club-detail", club_id=club.id)
+
+
+class ClubDetailView(LoginRequiredMixin, View):
+    def get(self, request, club_id):
+        club = get_object_or_404(Club.objects.select_related("leader"), id=club_id)
+        membership = ClubMembership.objects.filter(club=club, user=request.user).first()
+        is_member = request.user == club.leader or (membership and membership.status == ClubMembership.Status.ACTIVE)
+        context = {"club": club, "membership": membership, "is_member": is_member, "is_leader": request.user == club.leader}
+        if is_member:
+            leaderboard = club_monthly_leaderboard(club)
+            members = club.memberships.select_related("user").filter(status=ClubMembership.Status.ACTIVE)
+            upcoming_events = club.events.select_related("owner").filter(
+                Q(event_at__isnull=True) | Q(event_at__gte=timezone.now())
+            ).order_by("event_at", "-created_at")[:4]
+            context.update({
+                "members": members,
+                "member_count": members.count(),
+                "pending_memberships": club.memberships.select_related("user").filter(status=ClubMembership.Status.PENDING) if request.user == club.leader else [],
+                "pending_member_count": club.memberships.filter(status=ClubMembership.Status.PENDING).count() if request.user == club.leader else 0,
+                "posts": club.posts.select_related("author")[:12],
+                "messages": club.messages.select_related("author").order_by("-created_at")[:50][::-1],
+                "photos": club.photos.select_related("uploader")[:8],
+                "upcoming_events": upcoming_events,
+                "club_event_count": club.events.count(),
+                "leaderboard": leaderboard or club_leaderboard_preview(),
+                "leaderboard_preview": not bool(leaderboard),
+            })
+        return render(request, "chillme/club_detail.html", context)
+
+
+class ClubJoinView(LoginRequiredMixin, View):
+    def post(self, request, club_id):
+        club = get_object_or_404(Club, id=club_id)
+        membership, created = ClubMembership.objects.get_or_create(club=club, user=request.user, defaults={"status": ClubMembership.Status.PENDING})
+        if not created and membership.status == ClubMembership.Status.REJECTED:
+            membership.status = ClubMembership.Status.PENDING
+            membership.save(update_fields=["status"])
+        messages.info(request, "入會申請已送出，等待團長審核。")
+        return redirect("chillme:club-detail", club_id=club.id)
+
+
+class ClubMembershipApprovalView(LoginRequiredMixin, View):
+    def post(self, request, club_id, membership_id):
+        club = get_object_or_404(Club, id=club_id, leader=request.user)
+        membership = get_object_or_404(ClubMembership, id=membership_id, club=club, status=ClubMembership.Status.PENDING)
+        membership.status = ClubMembership.Status.ACTIVE if request.POST.get("decision") == "approve" else ClubMembership.Status.REJECTED
+        membership.save(update_fields=["status"])
+        return redirect("chillme:club-detail", club_id=club.id)
+
+
+class ClubCodeRegenerateView(LoginRequiredMixin, View):
+    def post(self, request, club_id):
+        club = get_object_or_404(Club, id=club_id, leader=request.user)
+        from .models import generate_club_code
+        code = generate_club_code()
+        while Club.objects.filter(code=code).exists():
+            code = generate_club_code()
+        club.code = code
+        club.save(update_fields=["code"])
+        messages.success(request, "新的俱樂部代碼已產生，舊代碼已失效。")
+        return redirect("chillme:club-detail", club_id=club.id)
+
+
+class ClubPostCreateView(LoginRequiredMixin, View):
+    def post(self, request, club_id):
+        club = club_member_or_404(request, club_id)
+        title, content = request.POST.get("title", "").strip(), request.POST.get("content", "").strip()
+        if title and content:
+            ClubPost.objects.create(club=club, author=request.user, title=title, content=content, is_announcement=request.POST.get("is_announcement") == "on" and request.user == club.leader)
+        return redirect("chillme:club-detail", club_id=club.id)
+
+
+class ClubMessageCreateView(LoginRequiredMixin, View):
+    def post(self, request, club_id):
+        club = club_member_or_404(request, club_id)
+        content = request.POST.get("content", "").strip()
+        if content:
+            ClubMessage.objects.create(club=club, author=request.user, content=content)
+        return redirect("chillme:club-detail", club_id=club.id)
+
+
+class ClubPhotoCreateView(LoginRequiredMixin, View):
+    def post(self, request, club_id):
+        club = club_member_or_404(request, club_id)
+        image = request.FILES.get("image")
+        if not image:
+            messages.error(request, "請選擇一張圖片。")
+        elif not image.content_type.startswith("image/"):
+            messages.error(request, "請上傳圖片檔案。")
+        elif image.size > 10 * 1024 * 1024:
+            messages.error(request, "圖片大小不可超過 10MB。")
+        else:
+            ClubPhoto.objects.create(club=club, uploader=request.user, image=image, caption=request.POST.get("caption", "").strip())
+        return redirect("chillme:club-detail", club_id=club.id)
+
+
 class EventRegistrationView(LoginRequiredMixin, View):
     def post(self, request, event_id):
         notification = None
         with transaction.atomic():
             event = get_object_or_404(Event.objects.select_for_update(), id=event_id)
+            if event.club_id and request.user != event.club.leader and not ClubMembership.objects.filter(
+                club=event.club,
+                user=request.user,
+                status=ClubMembership.Status.ACTIVE,
+            ).exists():
+                messages.error(request, "這是俱樂部專屬活動，加入並通過審核後才能報名。")
+                return redirect("chillme:event-list")
             if event.capacity is not None and event.registrations.filter(
                 status=Registration.Status.ACTIVE,
             ).count() >= event.capacity:
@@ -380,6 +670,20 @@ class EventRegistrationView(LoginRequiredMixin, View):
                         status=desired_status,
                     )
                 notification = (event.id, request.user.id, event.requires_approval)
+                detail_url = reverse("chillme:event-detail", kwargs={"event_id": event.id})
+                Notification.objects.create(
+                    user=request.user,
+                    title="報名審核中" if event.requires_approval else "報名成功！",
+                    body=f"「{event.name}」" + ("正在等待主辦人審核。" if event.requires_approval else "已加入你的行程。"),
+                    link=detail_url,
+                )
+                if event.owner != request.user:
+                    Notification.objects.create(
+                        user=event.owner,
+                        title="有人報名你的活動",
+                        body=f"{participant_name} 報名了「{event.name}」。",
+                        link=detail_url,
+                    )
                 if event.requires_approval:
                     messages.success(request, "報名已送出，正在等待主辦審核。")
                 else:
@@ -401,14 +705,50 @@ class EventRegistrationView(LoginRequiredMixin, View):
 
 class EventRegistrationCancelView(LoginRequiredMixin, View):
     def post(self, request, event_id):
-        Registration.objects.filter(
+        registration = Registration.objects.filter(
             event_id=event_id,
             user=request.user,
             status__in=[Registration.Status.PENDING, Registration.Status.ACTIVE],
-        ).update(
-            status=Registration.Status.CANCELLED,
-            cancelled_at=timezone.now(),
-        )
+        ).select_related("event__owner").first()
+        if registration:
+            registration.status = Registration.Status.CANCELLED
+            registration.cancelled_at = timezone.now()
+            registration.save(update_fields=["status", "cancelled_at"])
+            if registration.event.owner != request.user:
+                Notification.objects.create(
+                    user=registration.event.owner,
+                    title="有人取消報名",
+                    body=f"{registration.participant_name} 取消了「{registration.event.name}」。",
+                    link=reverse("chillme:event-detail", kwargs={"event_id": event_id}),
+                )
+        return redirect("chillme:event-detail", event_id=event_id)
+
+
+class EventPhotoCreateView(LoginRequiredMixin, View):
+    def post(self, request, event_id):
+        event = get_object_or_404(Event, id=event_id)
+        allowed = request.user == event.owner or event.registrations.filter(user=request.user, status=Registration.Status.ACTIVE).exists()
+        image = request.FILES.get("image")
+        if not allowed:
+            messages.error(request, "只有主辦人或已報名者可以上傳活動照片。")
+        elif not image or not image.content_type.startswith("image/") or image.size > 10 * 1024 * 1024:
+            messages.error(request, "請上傳 10MB 以下的圖片檔案。")
+        else:
+            EventPhoto.objects.create(event=event, uploader=request.user, image=image, caption=request.POST.get("caption", "").strip())
+            messages.success(request, "照片已加入活動回憶！")
+        return redirect("chillme:event-detail", event_id=event_id)
+
+
+class EventFavoriteToggleView(LoginRequiredMixin, View):
+    def post(self, request, event_id):
+        event = get_object_or_404(Event, id=event_id)
+        favorite = EventFavorite.objects.filter(user=request.user, event=event)
+        if favorite.exists():
+            favorite.delete()
+            messages.info(request, "已從收藏移除。")
+        else:
+            EventFavorite.objects.create(user=request.user, event=event)
+            messages.success(request, "已收藏活動，可在個人檔案查看。")
         return redirect("chillme:event-detail", event_id=event_id)
 
 
@@ -427,6 +767,7 @@ class RegistrationApprovalView(LoginRequiredMixin, View):
             ):
                 registration.status = Registration.Status.ACTIVE
                 registration.save(update_fields=["status"])
+                Notification.objects.create(user=registration.user, title="報名已核准！", body=f"你可以參加「{event.name}」了。", link=reverse("chillme:event-detail", kwargs={"event_id": event.id}))
                 try:
                     send_registration_confirmation.run(event.id, registration.user_id)
                 except Exception:
@@ -438,7 +779,22 @@ class RegistrationApprovalView(LoginRequiredMixin, View):
                 registration.status = Registration.Status.CANCELLED
                 registration.cancelled_at = timezone.now()
                 registration.save(update_fields=["status", "cancelled_at"])
+                Notification.objects.create(user=registration.user, title="報名未通過", body=f"「{event.name}」的報名未獲核准。", link=reverse("chillme:event-detail", kwargs={"event_id": event.id}))
         return redirect("chillme:event-detail", event_id=event_id)
+
+
+class NotificationCenterView(LoginRequiredMixin, View):
+    def get(self, request):
+        notifications = Notification.objects.filter(user=request.user)
+        return render(request, "chillme/notification_center.html", {"notifications": notifications})
+
+
+class NotificationReadView(LoginRequiredMixin, View):
+    def post(self, request, notification_id):
+        notification = get_object_or_404(Notification, id=notification_id, user=request.user)
+        notification.is_read = True
+        notification.save(update_fields=["is_read"])
+        return redirect(notification.link or "chillme:notification-center")
 
 
 class AttendanceConfirmView(LoginRequiredMixin, View):
@@ -498,22 +854,40 @@ class MyProfileView(LoginRequiredMixin, View):
         return UserProfile.objects.get_or_create(user=user)[0]
 
     def get(self, request):
+        profile = self.get_profile(request.user)
         return render(request, self.template_name, {
-            "profile": self.get_profile(request.user),
+            "profile": profile,
+            "tags": Tag.objects.all(),
+            "favorite_events": Event.objects.filter(favorites__user=request.user).select_related("owner").order_by("event_at")[:12],
+            "activity_history": Registration.objects.filter(user=request.user).select_related("event").exclude(status=Registration.Status.CANCELLED).order_by("-created_at")[:12],
+            "participation_count": Registration.objects.filter(user=request.user, status__in=[Registration.Status.ACTIVE, Registration.Status.ATTENDED]).count(),
             "credit_summary": public_credit_summary(request.user),
+            "clubs": Club.objects.filter(Q(leader=request.user) | Q(memberships__user=request.user, memberships__status=ClubMembership.Status.ACTIVE)).distinct(),
+            "club_awards": ClubMonthlyAward.objects.filter(user=request.user).select_related("club")[:12],
         })
 
     def post(self, request):
         profile = self.get_profile(request.user)
         profile.display_name = request.POST.get("display_name", "").strip()[:50]
         profile.bio = request.POST.get("bio", "").strip()[:500]
-        profile.avatar_url = request.POST.get("avatar_url", "").strip()
-        profile.save(update_fields=["display_name", "bio", "avatar_url"])
+        profile.interests.set(Tag.objects.filter(id__in=request.POST.getlist("interests")))
+        gender = request.POST.get("gender", "")
+        profile.gender = gender if gender in dict(UserProfile.Gender.choices) else ""
+        from django.utils.dateparse import parse_date
+        birth_date = parse_date(request.POST.get("birth_date", ""))
+        profile.birth_date = birth_date
+        avatar = request.FILES.get("avatar")
+        if avatar and avatar.content_type.startswith("image/") and avatar.size <= 10 * 1024 * 1024:
+            profile.avatar = avatar
+            profile.save(update_fields=["display_name", "bio", "gender", "birth_date", "avatar"])
+        else:
+            profile.save(update_fields=["display_name", "bio", "gender", "birth_date"])
         return redirect("chillme:my-profile")
 
 
 class DashboardView(LoginRequiredMixin, View):
     def get(self, request):
+        profile = UserProfile.objects.get_or_create(user=request.user)[0]
         today = timezone.localdate()
         try:
             year = int(request.GET.get("year", today.year))
@@ -554,7 +928,9 @@ class DashboardView(LoginRequiredMixin, View):
             request,
             "chillme/dashboard.html",
             {
-                "profile": UserProfile.objects.get_or_create(user=request.user)[0],
+                "profile": profile,
+                "favorite_events": Event.objects.filter(favorites__user=request.user).order_by("event_at")[:3],
+                "participation_count": Registration.objects.filter(user=request.user, status__in=[Registration.Status.ACTIVE, Registration.Status.ATTENDED]).count(),
                 "credit_summary": public_credit_summary(request.user),
                 "owned_events": Event.objects.filter(owner=request.user).annotate(
                     active_registration_count=Count(

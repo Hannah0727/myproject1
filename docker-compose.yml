@@ -1,0 +1,71 @@
+services:
+  redis:
+    image: redis:8-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  migrate:
+    image: myproject1-test:local
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment: &django_test_environment
+      DJANGO_SETTINGS_MODULE: config.settings.dev
+      DJANGO_SECRET_KEY: docker-test-only-secret-key-not-for-production
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_DB: "1"
+      CELERY_BROKER_DB: "2"
+      CELERY_RESULT_DB: "3"
+    volumes:
+      - sqlite_data:/data
+    command: python manage.py migrate --noinput
+
+  web:
+    build: .
+    image: myproject1-test:local
+    depends_on:
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment: *django_test_environment
+    volumes:
+      - sqlite_data:/data
+    ports:
+      - "8000:8000"
+    command: python manage.py runserver 0.0.0.0:8000
+    restart: unless-stopped
+
+  worker:
+    image: myproject1-test:local
+    depends_on:
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment: *django_test_environment
+    volumes:
+      - sqlite_data:/data
+    command: celery -A config worker --loglevel=info
+    restart: unless-stopped
+
+  beat:
+    image: myproject1-test:local
+    depends_on:
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment: *django_test_environment
+    volumes:
+      - sqlite_data:/data
+    command: celery -A config beat --loglevel=info
+    restart: unless-stopped
+
+volumes:
+  sqlite_data:
