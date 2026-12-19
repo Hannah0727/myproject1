@@ -3,8 +3,8 @@ name: myproject1-production-demo
 x-django-environment: &django-environment
   DJANGO_SETTINGS_MODULE: config.settings.prod
   DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?Run scripts/initialize-production-demo.ps1 first}
-  DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-test.chillme.party}
-  DJANGO_CSRF_TRUSTED_ORIGINS: ${DJANGO_CSRF_TRUSTED_ORIGINS:-https://test.chillme.party}
+  DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-chillme.party,test.chillme.party}
+  DJANGO_CSRF_TRUSTED_ORIGINS: ${DJANGO_CSRF_TRUSTED_ORIGINS:-https://chillme.party,https://test.chillme.party}
   DATABASE_URL: postgresql://${POSTGRES_USER:?}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:?}
   POSTGRES_DB: ${POSTGRES_DB:?}
   POSTGRES_USER: ${POSTGRES_USER:?}
@@ -79,7 +79,7 @@ services:
       - private_exports:/var/app/private-exports
     command: gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 3 --access-logfile - --error-logfile -
     healthcheck:
-      test: ["CMD-SHELL", "python -c \"import urllib.request; r=urllib.request.Request('http://127.0.0.1:8000/', headers={'Host':'test.chillme.party','X-Forwarded-Proto':'https'}); urllib.request.urlopen(r, timeout=5).read()\""]
+      test: ["CMD-SHELL", "python -c \"import urllib.request; r=urllib.request.Request('http://127.0.0.1:8000/', headers={'Host':'chillme.party','X-Forwarded-Proto':'https'}); urllib.request.urlopen(r, timeout=5).read()\""]
       interval: 10s
       timeout: 5s
       retries: 12
