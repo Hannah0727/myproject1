@@ -185,6 +185,9 @@ STATIC_URL = 'static/'
 STATIC_URL = "static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
 
+MEDIA_URL = "/media/"
+MEDIA_ROOT = BASE_DIR / "media"
+
 STORAGES = {
     "staticfiles": {
         "BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage",
@@ -248,6 +251,7 @@ EMAIL_BACKEND = "apps.accounts.email_backend.ResendEmailBackend"
 DEFAULT_FROM_EMAIL = RESEND_FROM_EMAIL
 
 CELERY_BEAT_SCHEDULE = {
+    "finalize-club-monthly-awards": {"task": "apps.chillme.tasks.finalize_club_monthly_awards", "schedule": crontab(hour=0, minute=10, day_of_month="1")},
     "test-heartbeat-every-30-seconds": {
         "task": "apps.chillme.tasks.test_celery_task",
         "schedule": 30.0,

@@ -2,6 +2,7 @@
 __pycache__/
 *.py[cod]
 .env
+.env.production-demo
 db.sqlite3
 .spectra/
 docs/spectra/.vector-search.db*
