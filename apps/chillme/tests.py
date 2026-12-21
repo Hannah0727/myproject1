@@ -709,6 +709,13 @@ class EventParticipationTests(TestCase):
         self.assertEqual(email_message.return_value.attach_alternative.call_args.args[1], "text/html")
 
 
+@override_settings(
+    STORAGES={
+        "staticfiles": {
+            "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage",
+        },
+    },
+)
 class ClubCommunityTests(TestCase):
     def setUp(self):
         user_model = get_user_model()
@@ -768,6 +775,14 @@ class ClubCommunityTests(TestCase):
 
         self.assertContains(response, self.club.name)
         self.assertContains(response, "金牌")
+
+    def test_empty_club_leaderboard_does_not_show_demo_members(self):
+        self.client.force_login(self.leader)
+
+        response = self.client.get(reverse("chillme:club-detail", kwargs={"club_id": self.club.id}))
+
+        self.assertContains(response, "本月尚無排行紀錄")
+        self.assertNotContains(response, "小安")
 
     @patch("django.utils.timezone.localdate", return_value=datetime(2026, 12, 15).date())
     def test_monthly_awards_keep_first_three_person_snapshot_when_task_retries(self, _localdate):

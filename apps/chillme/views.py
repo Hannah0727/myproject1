@@ -2,7 +2,6 @@
 import calendar
 import logging
 from collections import defaultdict
-from types import SimpleNamespace
 from datetime import datetime, time, timedelta
 from hashlib import sha256
 
@@ -80,18 +79,6 @@ def club_monthly_leaderboard(club):
         item["rank"] = index + 1
         item["badge"] = ("🥇 金牌" if index == 0 else ("🥈 銀牌" if index == 1 else ("🥉 銅牌" if index == 2 else "")))
     return ranking
-
-
-def club_leaderboard_preview():
-    examples = [
-        ("小安", 46, 3, "🥇 金牌"),
-        ("阿凱", 31, 2, "🥈 銀牌"),
-        ("Mia", 18, 1, "🥉 銅牌"),
-    ]
-    return [
-        {"rank": index + 1, "user": SimpleNamespace(username=name, profile=SimpleNamespace(display_name=name)), "points": points, "attendances": attendances, "badge": badge}
-        for index, (name, points, attendances, badge) in enumerate(examples)
-    ]
 
 
 def credit_window_is_open(event, now=None):
@@ -555,8 +542,7 @@ class ClubDetailView(LoginRequiredMixin, View):
                 "photos": club.photos.select_related("uploader")[:8],
                 "upcoming_events": upcoming_events,
                 "club_event_count": club.events.count(),
-                "leaderboard": leaderboard or club_leaderboard_preview(),
-                "leaderboard_preview": not bool(leaderboard),
+                "leaderboard": leaderboard,
             })
         return render(request, "chillme/club_detail.html", context)
 
